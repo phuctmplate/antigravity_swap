@@ -13,11 +13,13 @@
 ## Preview
 
 ### Sidebar Integration, Auto-Switch & Status Bar
+
 Integrated directly into the Antigravity IDE sidebar with Instant & Total Pool gauges, per-window 5-hour / Weekly quota breakdowns, configurable Auto-Switch target, and real-time Status Bar telemetry:
 
 <img src="media/preview-sidebar.png" width="100%" alt="Antigravity Swap Sidebar Preview" />
 
 ### Wide Quota Dashboard & Per-Model Breakdown
+
 Full dashboard view with responsive side-by-side account management, Instant quota health gauges, and real-time per-model monitors:
 
 <img src="media/preview-dashboard.png" width="100%" alt="Antigravity Swap Dashboard Preview" />
@@ -26,7 +28,7 @@ Full dashboard view with responsive side-by-side account management, Instant quo
 
 ## Key Features
 
-- **Zero-Reload Seamless Switching**: Switch between multiple accounts instantly with zero window reload or IDE restart.
+- **Zero-Reload Seamless Switching**: Switch between multiple accounts instantly with zero window reload or IDE restart, or re-apply your current session anytime with **Re-switch**.
 - **Explicit Account Control**: Stay in full control of your active account without unexpected automatic imports.
 - **Real-Time Quota Tracking**: Monitor live quota balances across all connected accounts directly in the sidebar dashboard and status bar.
 - **Decoupled Quota Windows**: Accurately tracks 5-hour rolling limits and 7-day weekly capacity across Gemini, Claude & GPT, and Argon model families.
@@ -39,17 +41,17 @@ Full dashboard view with responsive side-by-side account management, Instant quo
 
 ## Available Commands
 
-| Command | Description |
-| :--- | :--- |
-| **Open Quota & Account Dashboard**<br>`antigravitySwap.openDashboard` | Open the rich dashboard in the sidebar |
-| **Pop Out Dashboard (Detach Window)**<br>`antigravitySwap.popOutDashboard` | Detach the dashboard into a native floating window |
-| **Switch Active Account**<br>`antigravitySwap.switchAccount` | Switch between accounts instantly without reloading |
-| **Re-login / Reconnect Account**<br>`antigravitySwap.reloginAccount` | Re-authenticate or recover a session marked Not Verified |
-| **Add Account (Google OAuth)**<br>`antigravitySwap.addAccount` | Connect a new account via Google OAuth web flow |
-| **Add Account (Paste Refresh/Access Token)**<br>`antigravitySwap.addAccountManual` | Add or update an account using an Access / Refresh Token |
-| **Refresh All Account Quotas**<br>`antigravitySwap.refreshQuotas` | Fetch fresh quota balances from cloud services |
-| **Restore Original Antigravity IDE Extension**<br>`antigravitySwap.restoreOriginalIdeExtension` | Revert legacy IDE extension patch back to pristine backup |
-| **Enable Antigravity IDE Extension Patch**<br>`antigravitySwap.enableIdeExtensionPatch` | Re-enable legacy zero-reload extension patch where applicable |
+| Command                                                                                         | Description                                                               |
+| :---------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------ |
+| **Open Quota & Account Dashboard**<br>`antigravitySwap.openDashboard`                           | Open the rich dashboard in the sidebar                                    |
+| **Pop Out Dashboard (Detach Window)**<br>`antigravitySwap.popOutDashboard`                      | Detach the dashboard into a native floating window                        |
+| **Switch Active Account**<br>`antigravitySwap.switchAccount`                                    | Switch between accounts or re-switch the active account without reloading |
+| **Re-login / Reconnect Account**<br>`antigravitySwap.reloginAccount`                            | Re-authenticate or recover a session marked Not Verified                  |
+| **Add Account (Google OAuth)**<br>`antigravitySwap.addAccount`                                  | Connect a new account via Google OAuth web flow                           |
+| **Add Account (Paste Refresh/Access Token)**<br>`antigravitySwap.addAccountManual`              | Add or update an account using an Access / Refresh Token                  |
+| **Refresh All Account Quotas**<br>`antigravitySwap.refreshQuotas`                               | Fetch fresh quota balances from cloud services                            |
+| **Restore Original Antigravity IDE Extension**<br>`antigravitySwap.restoreOriginalIdeExtension` | Revert legacy IDE extension patch back to pristine backup                 |
+| **Enable Antigravity IDE Extension Patch**<br>`antigravitySwap.enableIdeExtensionPatch`         | Re-enable legacy zero-reload extension patch where applicable             |
 
 ---
 
@@ -70,17 +72,21 @@ Configure these options in your VS Code / Antigravity IDE `settings.json`:
 ## IDE Session Integration & Manual Restoration
 
 ### How Does Zero-Reload Hot-Switching Work?
+
 Antigravity IDE was originally designed for a single static login session. When dynamically switching accounts, the default session listener would normally require a full window reload.
 
 Antigravity Swap integrates seamlessly with Antigravity IDE:
+
 - **Instant Live Switching**: Updates the active account credentials and session state in real time so the IDE immediately adopts the new account with **zero window reload**.
 - **Session Verification & Rollback**: Verifies the switched session cleanly and protects your workflow against expired or unverified credentials.
 - **No Interruption**: Continue editing code and chatting with the AI agent immediately with no IDE restart.
 
 ### Pristine Backup & Restoration Guide
+
 Before applying session optimization, an untouched pristine backup (`extension.js.bak`) is **always created automatically**.
 
 **Default Backup Paths:**
+
 - **Windows**:
   ```plaintext
   %LOCALAPPDATA%\Programs\Antigravity IDE\resources\app\extensions\antigravity\dist\extension.js.bak
@@ -91,6 +97,7 @@ Before applying session optimization, an untouched pristine backup (`extension.j
   ```
 
 **How to restore original files:**
+
 1. **1-Click (Recommended)**: Open Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), run **`Antigravity Swap: Restore Original IDE Extension`**, then reload window.
 2. **Manual Restoration**: Navigate to the directory above, delete `extension.js`, and rename `extension.js.bak` back to `extension.js`.
 
@@ -106,7 +113,7 @@ All OAuth tokens and credentials are encrypted and stored inside native OS secur
 
 > [!CAUTION]
 > **Use at Your Own Discretion**
-> 
+>
 > - **Antigravity Swap** is an independent, community-developed third-party extension and is **not affiliated with, endorsed by, sponsored by, or officially supported by Google, DeepMind, or Codeium**.
 > - This software is provided **"as is"**, without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, or non-infringement.
 > - The developers and contributors of this extension **assume NO responsibility or liability** for:

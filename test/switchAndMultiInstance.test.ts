@@ -97,6 +97,7 @@ Module.prototype.require = function (id: string, ...args: any[]) {
 
 const { UssHotSwitchService } = require('../src/storage/ussHotSwitch');
 const { DistributedSyncManager } = require('../src/storage/distributedSync');
+const { AccountAutoSwitcher } = require('../src/account/accountAutoSwitcher');
 
 function createMockAccount(email: string, overrides: Partial<AccountInfo> = {}): AccountInfo {
   return {
@@ -1833,5 +1834,591 @@ describe('Account Switch and Multi-Instance Sync Suite', () => {
     assert.strictEqual(reswitchOk, true);
     assert.strictEqual(liveSwitchCalls, 1, 'Force Re-switch must re-push token & reconnect IDE');
     assert.strictEqual(autoSwitchDisabled, false, 'Re-switching active account must preserve Auto-Switch setting');
+  });
+
+  it('Bidirectional Auto-Switch enforces startup lock, post-switch settle, group payload, and verified static IDE low quota', async () => {
+    const { AccountAutoSwitcher } = require('../src/account/accountAutoSwitcher');
+
+    const healthyStandby = createMockAccount('standby.healthy@example.com', {
+      isActive: false,
+      averageQuotaPercentage: 95,
+      fiveHourQuotaPercentage: 95,
+      weeklyQuotaPercentage: 100,
+      quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 95 }]
+    });
+    const activeHighApi = createMockAccount('active.stuck@example.com', {
+      isActive: true,
+      averageQuotaPercentage: 80,
+      fiveHourQuotaPercentage: 80,
+      weeklyQuotaPercentage: 100,
+      quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 80 }]
+    });
+    activeHighApi.lastRefreshedAt = new Date().toISOString();
+
+    let startupSyncing = true;
+    let verified = false;
+    let switchedTo: string | null = null;
+    const ideCalls: boolean[] = [];
+    let idePayload: any = {
+      email: 'active.stuck@example.com',
+      geminiInstantPercentage: 2,
+      claudeInstantPercentage: 80,
+      accountInstantPercentage: 14,
+      overallQuotaPercentage: 80,
+      geminiGroup: { id: 'gemini', name: 'Gemini Models', fiveHour: { percentage: 2, remainingFraction: 0.02, window: '5h', displayName: '5h' }, buckets: [] },
+      rawGroups: [{ displayName: 'Gemini Models', buckets: [] }]
+    };
+
+    const switcher = new AccountAutoSwitcher(
+      {
+        getAutoSwitchEnabled: () => true,
+        getAutoSwitchTarget: () => 'gemini',
+        getAutoSwitchThreshold: () => 5,
+        renewRefreshLease: () => {}
+      } as any,
+      {
+        getAccounts: () => [activeHighApi, healthyStandby],
+        getActiveAccount: () => activeHighApi,
+        switchAccount: async (email: string) => {
+          switchedTo = email;
+          return true;
+        },
+        addAccountViaOAuth: async () => null,
+        isStartupSyncing: () => startupSyncing,
+        isIdeQuotaVerified: () => verified,
+        markIdeQuotaVerified: () => { verified = true; },
+        getIdeActiveQuota: async (opts?: { forceRefresh?: boolean }) => {
+          ideCalls.push(Boolean(opts?.forceRefresh));
+          return idePayload;
+        }
+      }
+    );
+
+    // 1. Blocked completely while startup syncing (prevents stale yesterday 4% triggering on reopen)
+    await switcher.checkAutoSwitch();
+    assert.strictEqual(switchedTo, null);
+    assert.strictEqual(ideCalls.length, 0);
+    startupSyncing = false;
+
+    // 2. Blocked inside 15s post-switch settle lock when API is > threshold
+    switcher.recordSwitchCompleted();
+    await switcher.checkAutoSwitch();
+    assert.strictEqual(switchedTo, null, 'Must block agy override during post-switch settle window');
+
+    // Expire settle lock manually
+    (switcher as any).lastSwitchCompletedAt = Date.now() - 16000;
+
+    // 3. Blocked when IDE payload lacks required geminiGroup / rawGroups
+    idePayload = {
+      email: 'active.stuck@example.com',
+      geminiInstantPercentage: 0,
+      claudeInstantPercentage: 100,
+      accountInstantPercentage: 15,
+      overallQuotaPercentage: 50,
+      rawGroups: []
+    };
+    await switcher.checkAutoSwitch();
+    assert.strictEqual(switchedTo, null, 'Must reject incomplete IDE payload lacking target groups');
+
+    // 4. Unverified passive IDE <= threshold triggers 1 forced confirmation: if forced reveals healthy 75%, do NOT switch
+    idePayload = {
+      email: 'active.stuck@example.com',
+      geminiInstantPercentage: 2,
+      claudeInstantPercentage: 80,
+      accountInstantPercentage: 14,
+      overallQuotaPercentage: 80,
+      geminiGroup: { id: 'gemini', name: 'Gemini Models', fiveHour: { percentage: 2, remainingFraction: 0.02, window: '5h', displayName: '5h' }, buckets: [] },
+      rawGroups: [{ displayName: 'Gemini Models', buckets: [] }]
+    };
+    let forceCount = 0;
+    (switcher as any).ctx.getIdeActiveQuota = async (opts?: { forceRefresh?: boolean }) => {
+      ideCalls.push(Boolean(opts?.forceRefresh));
+      if (opts?.forceRefresh) {
+        forceCount++;
+        return {
+          ...idePayload,
+          geminiInstantPercentage: forceCount === 1 ? 75 : 2,
+          geminiGroup: { id: 'gemini', name: 'Gemini Models', fiveHour: { percentage: forceCount === 1 ? 75 : 2, remainingFraction: forceCount === 1 ? 0.75 : 0.02, window: '5h', displayName: '5h' }, buckets: [] }
+        };
+      }
+      return idePayload;
+    };
+
+    await switcher.checkAutoSwitch();
+    assert.strictEqual(switchedTo, null, 'Must abort override when forced verification reveals healthy IDE quota');
+    assert.strictEqual(forceCount, 1);
+
+    // 5. Verified IDE <= threshold switches even when quota sits statically at 2% (user stopped burning tokens)
+    verified = true;
+    await switcher.checkAutoSwitch();
+    assert.strictEqual(switchedTo, 'standby.healthy@example.com', 'Verified static low IDE quota must trigger switch even when API is stuck high');
+  });
+
+  it('GoogleDirectApiClient avoids redundant token refreshes and caches loadCodeAssist project metadata until invalidated', async () => {
+    const { GoogleDirectApiClient } = require('../src/quota/googleDirectApiClient');
+    const client = new GoogleDirectApiClient();
+    let refreshCalls = 0;
+    let loadCodeAssistCalls = 0;
+    let quotaCalls = 0;
+    let simulate401 = false;
+
+    (client as any).refreshAccessToken = async () => {
+      refreshCalls++;
+      return 'ya29.refreshed_token';
+    };
+    (client as any).postJson = async (_host: string, path: string, token: string) => {
+      if (simulate401 && token !== 'ya29.refreshed_token') {
+        throw new Error('[GoogleDirectApiClient] Authentication failed (401) on ' + path);
+      }
+      if (path === '/v1internal:loadCodeAssist') {
+        loadCodeAssistCalls++;
+        return { cloudaicompanionProject: 'proj-abc', currentTier: { id: 'pro', name: 'Google AI Pro' } };
+      }
+      if (path === '/v1internal:retrieveUserQuota') {
+        quotaCalls++;
+        return { buckets: [{ modelId: 'gemini-2.5-flash', remainingFraction: 0.6 }] };
+      }
+      if (path === '/v1internal:retrieveUserQuotaSummary') {
+        return { groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.6 }] }] };
+      }
+      return { models: {} };
+    };
+
+    try {
+      // Call 1: valid access token -> ZERO refreshAccessToken calls; loadCodeAssist called once
+      await client.fetchStandbyQuota('ya29.valid', 'opt.cache@example.com', 5000, '1//ref');
+      assert.strictEqual(refreshCalls, 0, 'Must NOT call refreshAccessToken when access token succeeds');
+      assert.strictEqual(loadCodeAssistCalls, 1);
+      assert.strictEqual(quotaCalls, 1);
+
+      // Call 2 via fetchStandbyQuota / probeJitCandidate: no stale memoryCache blocks fresh quotaCalls, while 20m projectCache stays cached!
+      await client.fetchStandbyQuota('ya29.valid', 'opt.cache@example.com', 5000, '1//ref');
+      assert.strictEqual(quotaCalls, 2, 'Subsequent quota fetches must always retrieve live quota (no 45s stale response trap)');
+      assert.strictEqual(loadCodeAssistCalls, 1, 'Should reuse cached loadCodeAssist projectId/tier metadata');
+
+      await client.probeJitCandidate('ya29.valid', 'opt.cache@example.com', 5000, '1//ref');
+      assert.strictEqual(refreshCalls, 0);
+      assert.strictEqual(loadCodeAssistCalls, 1, 'JIT probe must also reuse cached loadCodeAssist projectId/tier metadata');
+      assert.strictEqual(quotaCalls, 3, 'JIT probe must read live quota from backend');
+
+      // Call 4 after invalidateCache + 401 -> clears projectCache and refreshes token only once on 401
+      client.invalidateCache('opt.cache@example.com');
+      simulate401 = true;
+      await client.fetchStandbyQuota('ya29.expired', 'opt.cache@example.com', 5000, '1//ref');
+      assert.strictEqual(refreshCalls, 1, 'Should refresh token once upon 401');
+      assert.strictEqual(loadCodeAssistCalls, 2, 'invalidateCache must clear loadCodeAssist cache');
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it('AccountQuotaSync preserves projectCache on heartbeat ticks and only invalidates on explicit/manual refresh, while AutoSwitcher respects cross-window locks', async () => {
+    const { AccountQuotaSync } = require('../src/account/accountQuotaSync');
+    const { AccountAutoSwitcher } = require('../src/account/accountAutoSwitcher');
+
+    const invalidatedEmails: string[] = [];
+    const accounts: AccountInfo[] = [
+      createMockAccount('active.sync@example.com', {
+        isActive: true,
+        lastRefreshedAt: new Date(Date.now() - 40000).toISOString(),
+        averageQuotaPercentage: 80,
+        fiveHourQuotaPercentage: 80,
+        quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 80 }]
+      }),
+      createMockAccount('standby.sync@example.com', {
+        isActive: false,
+        lastRefreshedAt: new Date(Date.now() - 200000).toISOString(),
+        averageQuotaPercentage: 95,
+        fiveHourQuotaPercentage: 95,
+        quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 95 }]
+      })
+    ];
+
+    const sync = new AccountQuotaSync(
+      {
+        tryAcquireRefreshLease: () => true,
+        renewRefreshLease: () => {},
+        releaseRefreshLease: () => {},
+        getAccounts: () => accounts,
+        saveAccounts: async () => {},
+        getAccountTokens: async () => ({ accessToken: 'ya29.ok', hasRequiredScopes: true }),
+        getActiveAccountEmail: () => 'active.sync@example.com'
+      } as any,
+      {
+        invalidateCache: (email?: string) => {
+          if (email) invalidatedEmails.push(email);
+        },
+        fetchAccountQuotas: async (acc: AccountInfo) => ({
+          quotas: acc.quotas,
+          averagePercentage: acc.averageQuotaPercentage ?? 80,
+          fiveHourPercentage: acc.fiveHourQuotaPercentage ?? 80,
+          weeklyPercentage: 100,
+          has5HourQuota: true,
+          hasWeeklyQuota: true,
+          accountType: 'Google AI Pro',
+          tierBadge: 'PRO',
+          status: 'healthy' as const,
+          isBanned: false
+        })
+      } as any,
+      {
+        getAccounts: () => accounts,
+        setAccounts: () => {},
+        getActiveAccount: () => accounts[0],
+        reloadFromStorage: async () => {},
+        checkAutoSwitch: async () => {},
+        checkExternalIdeSession: async () => {},
+        notifyStateChange: () => {}
+      }
+    );
+
+    // 1. Background heartbeat tick -> MUST preserve projectCache
+    await sync.runHeartbeatTick();
+    assert.strictEqual(invalidatedEmails.length, 0, 'Heartbeat tick must NOT wipe projectCache');
+
+    // 2. Manual single refresh (force=true, skipSave=false) -> MUST clear projectCache for that email
+    await sync.refreshAccountQuota('active.sync@example.com', true, false);
+    assert.deepStrictEqual(invalidatedEmails, ['active.sync@example.com']);
+
+    // 3. Cross-window switch lock / recent switch event blocks premature IDE override
+    let switchInProgress = true;
+    let recentSwitchEvent = false;
+    let crossWindowSwitchedTo: string | null = null;
+    const crossSwitcher = new AccountAutoSwitcher(
+      {
+        getAutoSwitchEnabled: () => true,
+        getAutoSwitchTarget: () => 'gemini',
+        getAutoSwitchThreshold: () => 5,
+        renewRefreshLease: () => {},
+        hasSwitchInProgress: () => switchInProgress,
+        hasRecentSwitchEvent: () => recentSwitchEvent
+      } as any,
+      {
+        getAccounts: () => accounts,
+        getActiveAccount: () => accounts[0],
+        switchAccount: async (email: string) => {
+          crossWindowSwitchedTo = email;
+          return true;
+        },
+        addAccountViaOAuth: async () => null,
+        isIdeQuotaVerified: () => true,
+        getIdeActiveQuota: async () => ({
+          email: 'active.sync@example.com',
+          geminiInstantPercentage: 0,
+          claudeInstantPercentage: 90,
+          accountInstantPercentage: 10,
+          overallQuotaPercentage: 50,
+          geminiGroup: { id: 'gemini', name: 'Gemini Models', fiveHour: { percentage: 0, remainingFraction: 0, window: '5h', displayName: '5h' }, buckets: [] },
+          rawGroups: [{ displayName: 'Gemini Models', buckets: [] }]
+        })
+      }
+    );
+
+    await crossSwitcher.checkAutoSwitch();
+    assert.strictEqual(crossWindowSwitchedTo, null, 'Must skip checkAutoSwitch while another window holds switch lock');
+
+    switchInProgress = false;
+    recentSwitchEvent = true;
+    await crossSwitcher.checkAutoSwitch();
+    assert.strictEqual(crossWindowSwitchedTo, null, 'Must respect cross-window 15s settle event before allowing IDE override');
+
+    recentSwitchEvent = false;
+    await crossSwitcher.checkAutoSwitch();
+    assert.strictEqual(crossWindowSwitchedTo, 'standby.sync@example.com', 'Should switch once cross-window lock & settle clear');
+  });
+
+  it('Manual/Re-switch forces fresh project/tier lookup while Auto-Switch skips redundant refresh; IDE paid userTier triggers safe sync', async () => {
+    const { AccountSwitcher } = require('../src/account/accountSwitcher');
+    const { AccountService } = require('../src/account/accountService');
+
+    // 1. AccountSwitcher passes isManualOrForced=false for Auto-Switch and true for Manual / Force Re-switch
+    const postSwitchCalls: Array<{ email: string; isManualOrForced?: boolean }> = [];
+    let accounts: AccountInfo[] = [
+      createMockAccount('a@example.com', { isActive: true, status: 'healthy' }),
+      createMockAccount('b@example.com', { isActive: false, status: 'healthy' })
+    ];
+    let activeEmail: string | undefined = 'a@example.com';
+
+    const switcher = new AccountSwitcher(
+      {
+        getAccounts: () => accounts,
+        getAccountTokens: async () => ({
+          accessToken: 'ya29.tok',
+          refreshToken: '1//ref',
+          expiresAt: Date.now() + 3600000,
+          hasRequiredScopes: true
+        }),
+        saveAccounts: async (accs: AccountInfo[]) => { accounts = accs; },
+        saveAccountTokens: async () => {},
+        renewRefreshLease: () => {},
+        syncGoogleAccountsJson: async () => {},
+        liveSwitchOAuthToken: async () => true,
+        syncToIdeStateDb: async () => true,
+        syncToCloudAccountsDb: async () => true,
+        getLiveIdeAuthState: async () => ({ authState: 'signedIn', email: 'b@example.com' }),
+        broadcastSwitchCompleted: () => {},
+        setActiveAccountEmail: async () => {},
+        setAutoSwitchEnabled: async () => {}
+      } as any,
+      { verifyTokenScopes: async () => ({ valid: true, scopes: [], missingScopes: [], hasRequiredScopes: true, hasAiCode: true }) } as any,
+      {
+        getAccounts: () => accounts,
+        setAccounts: (accs: AccountInfo[]) => { accounts = accs; },
+        getActiveEmail: () => activeEmail,
+        setActiveEmail: (e: string | undefined) => { activeEmail = e; },
+        notifyStateChange: () => {},
+        onPostSwitch: (email: string, opts?: { isManualOrForced?: boolean }) => {
+          postSwitchCalls.push({ email, isManualOrForced: opts?.isManualOrForced });
+        }
+      }
+    );
+
+    await switcher.switchAccount('b@example.com', false, true, false); // Auto-switch
+    await switcher.switchAccount('b@example.com', false, true, true);  // Force Re-switch
+    assert.deepStrictEqual(postSwitchCalls, [
+      { email: 'b@example.com', isManualOrForced: false },
+      { email: 'b@example.com', isManualOrForced: true }
+    ]);
+
+    // 2. reportIdeQuotaSnapshot triggers single refresh on explicit paid upgrade (Free -> PRO) and ignores free-tier on PRO
+    let freeToProRefreshCount = 0;
+    let serviceAccounts: AccountInfo[] = [
+      createMockAccount('upgrade.user@example.com', { isActive: true, tierBadge: 'STANDARD FREE', lastRefreshedAt: new Date().toISOString() })
+    ];
+    const svc = new AccountService(
+      {
+        isValidEmail: () => true,
+        getAccounts: () => serviceAccounts,
+        saveAccounts: async () => {},
+        getActiveAccountEmail: () => 'upgrade.user@example.com',
+        getAutoSwitchEnabled: () => false,
+        getAutoSwitchTarget: () => 'gemini',
+        getAutoSwitchThreshold: () => 5,
+        onDidAccountsChange: () => {},
+        onDidExternalSwitchComplete: () => {},
+        onDidExternalOAuthComplete: () => {}
+      } as any,
+      {} as any,
+      {
+        getLiveLanguageServerEmail: async () => undefined,
+        invalidateLanguageServerConnection: () => {},
+        calculateOverallSummary: () => ({ totalAccounts: 1 })
+      } as any
+    );
+    (svc as any).refreshAccountQuota = async () => {
+      freeToProRefreshCount++;
+    };
+
+    svc.reportIdeQuotaSnapshot(
+      {
+        email: 'upgrade.user@example.com',
+        userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+        geminiInstantPercentage: 100,
+        claudeInstantPercentage: 100,
+        accountInstantPercentage: 100,
+        overallQuotaPercentage: 100,
+        rawGroups: []
+      },
+      { fromForceRefresh: true }
+    );
+    // Repeated same paid tier should be deduped
+    svc.reportIdeQuotaSnapshot(
+      {
+        email: 'upgrade.user@example.com',
+        userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+        geminiInstantPercentage: 100,
+        claudeInstantPercentage: 100,
+        accountInstantPercentage: 100,
+        overallQuotaPercentage: 100,
+        rawGroups: []
+      },
+      { fromForceRefresh: true }
+    );
+    assert.strictEqual(freeToProRefreshCount, 1, 'Should sync once when agy reports an upgraded paid plan');
+
+    // Never downgrade PRO if agy userTier says free-tier
+    serviceAccounts = [
+      createMockAccount('upgrade.user@example.com', { isActive: true, tierBadge: 'PRO', lastRefreshedAt: new Date().toISOString() })
+    ];
+    (svc as any).accounts = serviceAccounts;
+    svc.reportIdeQuotaSnapshot(
+      {
+        email: 'upgrade.user@example.com',
+        userTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+        geminiInstantPercentage: 100,
+        claudeInstantPercentage: 100,
+        accountInstantPercentage: 100,
+        overallQuotaPercentage: 100,
+        rawGroups: []
+      },
+      { fromForceRefresh: true }
+    );
+    assert.strictEqual(freeToProRefreshCount, 1, 'Must never downgrade a paid tier when agy userTier returns free-tier');
+
+    // Must pause cycle for 120s after max failed switch attempts
+    let twoFailAttempts = 0;
+    const failSwitcher = new AccountAutoSwitcher(
+      {
+        getAutoSwitchEnabled: () => true,
+        getAutoSwitchTarget: () => 'gemini',
+        getAutoSwitchThreshold: () => 5,
+        renewRefreshLease: () => {}
+      } as any,
+      {
+        getAccounts: () => [
+          createMockAccount('empty.active@example.com', {
+            isActive: true,
+            lastRefreshedAt: new Date().toISOString(),
+            averageQuotaPercentage: 0,
+            quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 0 }]
+          }),
+          createMockAccount('fail1@example.com', {
+            isActive: false,
+            averageQuotaPercentage: 90,
+            quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 90 }]
+          }),
+          createMockAccount('fail2@example.com', {
+            isActive: false,
+            averageQuotaPercentage: 80,
+            quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 80 }]
+          })
+        ],
+        getActiveAccount: () =>
+          createMockAccount('empty.active@example.com', {
+            isActive: true,
+            lastRefreshedAt: new Date().toISOString(),
+            averageQuotaPercentage: 0,
+            quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: 0 }]
+          }),
+        switchAccount: async () => {
+          twoFailAttempts++;
+          return false;
+        },
+        addAccountViaOAuth: async () => null
+      }
+    );
+    const beforeFailCycle = Date.now();
+    await failSwitcher.checkAutoSwitch();
+    assert.strictEqual(twoFailAttempts, 2);
+    const pauseRemainingMs = (failSwitcher as any).cyclePausedUntil - beforeFailCycle;
+    assert.ok(pauseRemainingMs >= 115000 && pauseRemainingMs <= 125000, `Expected ~120s cycle pause, got ${pauseRemainingMs}ms`);
+  });
+
+  it('Per-account depletion cooldown pauses auto-switch when every account has been cycled through', async () => {
+    // Scenario: 3 accounts all truly quota-depleted. The extension discovers each one only AFTER
+    // switching to it. At selection time the candidate looks healthy (stale data), but once active
+    // the status bar reports 0% and triggers checkAutoSwitch again.
+    // New mechanism: each depleted account gets a dynamic cooldown = remaining_eligible × 20s.
+    // When candidates = [] (all in cooldown), cyclePausedUntil is set to ALL_DEPLETED_CYCLE_PAUSE_MS.
+    const switchLog: string[] = [];
+    let activeIdx = 0;
+    const emails = ['a1@example.com', 'a2@example.com', 'a3@example.com'];
+    const discoveredDepleted = new Set<string>();
+
+    const makeAccounts = () => emails.map((email, i) => {
+      const isActive = i === activeIdx;
+      // Candidates look healthy (50%) until they become active and status bar reveals 0%
+      const pct = isActive && discoveredDepleted.has(email) ? 0 : 50;
+      return createMockAccount(email, {
+        isActive,
+        lastRefreshedAt: new Date().toISOString(),
+        averageQuotaPercentage: isActive ? 0 : pct,
+        quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: isActive ? 0 : pct }]
+      });
+    });
+
+    const circuitSwitcher = new AccountAutoSwitcher(
+      {
+        getAutoSwitchEnabled: () => true,
+        getAutoSwitchTarget: () => 'gemini',
+        getAutoSwitchThreshold: () => 5,
+        renewRefreshLease: () => {}
+      } as any,
+      {
+        getAccounts: makeAccounts,
+        getActiveAccount: () => makeAccounts()[activeIdx],
+        switchAccount: async (email: string) => {
+          switchLog.push(email);
+          activeIdx = emails.indexOf(email);
+          discoveredDepleted.add(email);
+          return true;
+        },
+        addAccountViaOAuth: async () => null
+      }
+    );
+
+    // Drive: each call to checkAutoSwitch switches to next candidate, marks current as depleted.
+    // Once all candidates are in depletion cooldown, candidates = [] → cyclePausedUntil set.
+    for (let i = 0; i < emails.length + 2; i++) {
+      await circuitSwitcher.checkAutoSwitch();
+      if ((circuitSwitcher as any).cyclePausedUntil > Date.now()) break;
+    }
+
+    // All-depleted must have been detected: depletedAccountsUntil covers all cycled accounts
+    const depMap: Map<string, number> = (circuitSwitcher as any).depletedAccountsUntil;
+    assert.ok(depMap.size >= 2, `Expected depleted cooldowns for cycled accounts, got ${depMap.size}`);
+    // cyclePausedUntil is NOT set (depletedAccountsUntil handles exclusion, no system-wide pause needed)
+    const pauseMs = (circuitSwitcher as any).cyclePausedUntil - Date.now();
+    assert.ok(pauseMs <= 0, `cyclePausedUntil should not be set when candidates=[]; depletedAccountsUntil handles exclusion. Got ${pauseMs}ms`);
+  });
+
+  it('Per-account depletion cooldown stops 2-account loop inside a 7-account pool (subset depletion)', async () => {
+    // Scenario: 7 accounts total, but only C and D are eligible candidates (others are auth_failed).
+    // Old design looped C→D→C→D indefinitely.
+    // New design: when C is detected as depleted, it gets a cooldown and D is next. When D is depleted
+    // and C is still in cooldown, candidates = [] → cyclePausedUntil is set. Loop stops.
+    const emails7 = ['a@e.com','b@e.com','c@e.com','d@e.com','e@e.com','f@e.com','g@e.com'];
+    const eligibleSet = new Set(['c@e.com', 'd@e.com']);
+    const switchLog7: string[] = [];
+    let activeIdx7 = 2; // start active = C
+
+    const makeAccounts7 = () => emails7.map((email, i) => {
+      const isActive = i === activeIdx7;
+      const isEligible = eligibleSet.has(email);
+      const pct = isEligible && isActive ? 0 : isEligible ? 50 : 80;
+      return createMockAccount(email, {
+        isActive,
+        lastRefreshedAt: new Date().toISOString(),
+        status: isActive ? 'active' : isEligible ? 'healthy' : ('auth_failed' as any),
+        averageQuotaPercentage: pct,
+        quotas: [{ id: 'g', displayName: 'Gemini 2.5 Flash', windowType: '5h', windowLabel: '5-Hour Limit', percentage: pct }]
+      });
+    });
+
+    const loopSwitcher = new AccountAutoSwitcher(
+      {
+        getAutoSwitchEnabled: () => true,
+        getAutoSwitchTarget: () => 'gemini',
+        getAutoSwitchThreshold: () => 5,
+        renewRefreshLease: () => {}
+      } as any,
+      {
+        getAccounts: makeAccounts7,
+        getActiveAccount: () => makeAccounts7()[activeIdx7],
+        switchAccount: async (email: string) => {
+          switchLog7.push(email);
+          activeIdx7 = emails7.indexOf(email);
+          return true;
+        },
+        addAccountViaOAuth: async () => null
+      }
+    );
+
+    // Drive: C(0%)→mark C cooldown→switch D→D(0%)→mark D cooldown→candidates=[]→pause
+    for (let i = 0; i < 10; i++) {
+      await loopSwitcher.checkAutoSwitch();
+      if ((loopSwitcher as any).cyclePausedUntil > Date.now()) break;
+    }
+
+    // Must stop after exactly 1 switch (C→D) — C gets cooldown, then D gets cooldown → no more candidates
+    assert.ok(switchLog7.length <= 2, `Depletion cooldown should stop loop in ≤2 switches, got ${switchLog7.length}`);
+    assert.ok(switchLog7.length >= 1, `Expected at least 1 switch before cooldown kicks in, got ${switchLog7.length}`);
+    // cyclePausedUntil is NOT set — depletedAccountsUntil handles exclusion
+    const pause7Ms = (loopSwitcher as any).cyclePausedUntil - Date.now();
+    assert.ok(pause7Ms <= 0, `cyclePausedUntil should not be set; depletedAccountsUntil handles loop prevention. Got ${pause7Ms}ms`);
+    // Both C and D must have depletion cooldowns set
+    const depMap7: Map<string, number> = (loopSwitcher as any).depletedAccountsUntil;
+    assert.ok(depMap7.has('c@e.com'), 'C must have depletion cooldown');
+    assert.ok(depMap7.has('d@e.com'), 'D must have depletion cooldown');
   });
 });

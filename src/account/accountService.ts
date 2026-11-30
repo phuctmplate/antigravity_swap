@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { AccountInfo, OverallQuotaSummary, AutoSwitchTarget } from '../types';
 import { StorageService } from '../storage';
 import { OAuthService } from '../auth';
-import { QuotaService } from '../quota';
+import { QuotaService, IdeActiveQuotaResult, determineAccountTier } from '../quota';
 import { EXTENSION_DEFAULTS } from '../constants';
 import { AccountSwitcher } from './accountSwitcher';
 import { AccountAutoSwitcher } from './accountAutoSwitcher';
@@ -21,6 +21,9 @@ export class AccountService {
   private pendingManualSwitchEmail?: string;
   private isHotSyncingWindow = false;
   private isInitializing = false;
+  private isStartupSyncing = false;
+  private readonly verifiedIdeEmails = new Set<string>();
+  private readonly syncedIdeTierKeys = new Set<string>();
   private reloadDebounceTimer: NodeJS.Timeout | null = null;
   private readonly _onDidChangeState = new vscode.EventEmitter<void>();
   public readonly onDidChangeState = this._onDidChangeState.event;
@@ -49,9 +52,9 @@ export class AccountService {
       setActiveEmail: (email) => { this.activeEmail = email; },
       setIdeSessionEmail: (email) => { this.ideSessionEmail = email; },
       notifyStateChange,
-      onPostSwitch: (email) => {
-        this.quotaService.invalidateLanguageServerConnection();
-        this.quotaSync.refreshAccountQuota(email, true).catch(() => {});
+      onPostSwitch: (email, options) => {
+        const forceRefresh = Boolean(options?.isManualOrForced);
+        this.quotaSync.refreshAccountQuota(email, forceRefresh, false, forceRefresh).catch(() => {});
       }
 
     });
@@ -61,13 +64,16 @@ export class AccountService {
       getActiveAccount: () => this.getActiveAccount(),
       switchAccount: (email: string, isManual?: boolean, isSilent?: boolean, force?: boolean) => this.switchAccount(email, isManual, isSilent, force),
       addAccountViaOAuth: () => this.addAccountViaOAuth(),
-      getIdeActiveQuota: () => {
+      getIdeActiveQuota: (opts?: { forceRefresh?: boolean }) => {
         const activeEmail = this.getActiveAccount()?.email;
-        return this.quotaService.fetchActiveAccountQuotaFromIde(2500, false, {
+        return this.quotaService.fetchActiveAccountQuotaFromIde(2500, opts?.forceRefresh ?? false, {
           expectedEmail: activeEmail,
           skipCacheRead: true
         });
       },
+      isStartupSyncing: () => this.isStartupSyncing,
+      isIdeQuotaVerified: (email: string) => this.isIdeQuotaVerified(email),
+      markIdeQuotaVerified: (email: string) => this.markIdeQuotaVerified(email),
       probeCandidate: async (email: string) => {
         const tokens = await this.storage.getAccountTokens(email);
         if (!tokens?.accessToken) {
@@ -250,8 +256,69 @@ export class AccountService {
     } catch {}
   }
 
+  public isStartupSyncingState(): boolean {
+    return this.isStartupSyncing;
+  }
+
+  public isIdeQuotaVerified(email?: string): boolean {
+    if (!email) return false;
+    return this.verifiedIdeEmails.has(email.trim().toLowerCase());
+  }
+
+  public markIdeQuotaVerified(email?: string): void {
+    if (!email) return;
+    this.verifiedIdeEmails.add(email.trim().toLowerCase());
+  }
+
+  public reportIdeQuotaSnapshot(
+    ideRes: IdeActiveQuotaResult,
+    meta: { fromForceRefresh: boolean; observedOrganicDrop?: boolean }
+  ): void {
+    if (this.isStartupSyncing) return;
+    const active = this.getActiveAccount();
+    if (!active || !ideRes?.email) return;
+    const emailLower = active.email.trim().toLowerCase();
+    if (ideRes.email.trim().toLowerCase() !== emailLower) return;
+
+    const target = this.getAutoSwitchTarget();
+    const threshold = this.getAutoSwitchThreshold();
+    const ideTargetPct =
+      target === 'gemini'
+        ? ideRes.geminiInstantPercentage
+        : target === 'claude'
+          ? ideRes.claudeInstantPercentage
+          : ideRes.accountInstantPercentage;
+
+    // Safely detect explicit paid plan upgrades (Free->Pro, Pro->Ultra) reported by agy userTier/planInfo
+    if (ideRes.userTier || ideRes.planInfo?.planName || ideRes.planInfo?.teamsTier) {
+      const detected = determineAccountTier({
+        userTier: ideRes.userTier,
+        planName: ideRes.planInfo?.planName,
+        teamsTier: ideRes.planInfo?.teamsTier
+      });
+      if (detected.tierBadge !== 'STANDARD FREE' && detected.tierBadge !== active.tierBadge) {
+        const syncKey = `${emailLower}:${detected.tierBadge}`;
+        if (!this.syncedIdeTierKeys.has(syncKey)) {
+          this.syncedIdeTierKeys.add(syncKey);
+          this.refreshAccountQuota(active.email, true, false, true).catch(() => {});
+        }
+      }
+    }
+
+    if (ideTargetPct > threshold) {
+      this.verifiedIdeEmails.delete(emailLower);
+      return;
+    }
+
+    if (meta.fromForceRefresh || meta.observedOrganicDrop) {
+      this.verifiedIdeEmails.add(emailLower);
+    }
+  }
+
   public async initialize(): Promise<void> {
     this.isInitializing = true;
+    this.isStartupSyncing = true;
+    this.verifiedIdeEmails.clear();
     try {
       const rawAccounts = this.storage.getAccounts();
     this.accounts = rawAccounts.filter((a) => this.storage.isValidEmail(a.email));
@@ -374,8 +441,13 @@ export class AccountService {
       }
     });
 
-    // Initial quota check respects distributed lease & freshness threshold (force=false)
-    await this.refreshAllQuotas(false).catch((err) => console.warn('[Antigravity Swap] Initial quota refresh failed:', err));
+    try {
+      // Initial quota check respects distributed lease & freshness threshold (force=false)
+      await this.refreshAllQuotas(false).catch((err) => console.warn('[Antigravity Swap] Initial quota refresh failed:', err));
+    } finally {
+      this.isStartupSyncing = false;
+      this._onDidChangeState.fire();
+    }
 
     // ONLY auto-switch if auto-switch is explicitly enabled by user AND quotas were loaded
     if (this.isAutoSwitchEnabled()) {
@@ -430,6 +502,8 @@ export class AccountService {
       return false;
     }
     this.isHotSyncingWindow = true;
+    this.verifiedIdeEmails.clear();
+    this.autoSwitcher.recordSwitchCompleted();
     this.lifecycle.recordSessionSyncCooldown();
     try {
       const rawAccounts = this.storage.getAccounts();
@@ -559,8 +633,14 @@ export class AccountService {
       this.autoSwitcher.setAwaitingRecovery(false);
     } else {
       this.autoSwitcher.resetDepletionKey();
+      // User explicitly re-enabled auto-switch: clear all-depleted circuit breaker so a fresh
+      // candidate evaluation starts immediately instead of waiting out the 3-minute pause.
+      this.autoSwitcher.clearAllDepletedState();
     }
     this._onDidChangeState.fire();
+    if (enabled && !this.isStartupSyncing) {
+      this.checkAutoSwitch().catch(() => {});
+    }
   }
 
   public getAutoSwitchTarget(): AutoSwitchTarget {
@@ -591,10 +671,17 @@ export class AccountService {
     if (ok) {
       // Anchor post-switch cooldown to switch completion so reconnect/model fetches cannot trigger a premature release
       this.lifecycle.recordManualSwitch(email);
+      this.verifiedIdeEmails.clear();
+      this.autoSwitcher.recordSwitchCompleted();
       this.ideSessionEmail = emailLower;
       this.pendingManualSwitchEmail = undefined;
       this.autoSwitcher.setAwaitingRecovery(false);
       this.autoSwitcher.clearFailedCandidate(email);
+      if (isManual || force) {
+        // User deliberately chose an account: immediately release any all-depleted circuit-breaker
+        // pause so auto-switch resumes evaluation from the new account context.
+        this.autoSwitcher.clearAllDepletedState();
+      }
     } else if (isManual) {
       const target = this.accounts.find((a) => a.email.toLowerCase() === emailLower);
       const isAuthFailure = Boolean(target && (target.status === 'auth_failed' || target.needsReauth));
@@ -663,8 +750,13 @@ export class AccountService {
     return this.quotaSync.refreshAllQuotas(force, onProgress);
   }
 
-  public async refreshAccountQuota(email: string, force = false, skipSave = false): Promise<void> {
-    await this.quotaSync.refreshAccountQuota(email, force, skipSave);
+  public async refreshAccountQuota(
+    email: string,
+    force = false,
+    skipSave = false,
+    clearProjectCache = force && !skipSave
+  ): Promise<void> {
+    await this.quotaSync.refreshAccountQuota(email, force, skipSave, clearProjectCache);
     const acc = this.accounts.find((a) => a.email.toLowerCase() === email.toLowerCase());
     if (acc && acc.status === 'healthy') {
       this.autoSwitcher.clearFailedCandidate(email);

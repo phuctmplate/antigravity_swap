@@ -5,20 +5,21 @@ import { QuotaApiClient } from '../src/quota/quotaApiClient';
 import { determineAccountTier } from '../src/quota/quotaClassifier';
 
 describe('Google Direct API & Quota Engine Tests', () => {
-  it('GoogleDirectApiClient invalidates cache cleanly', () => {
+  it('GoogleDirectApiClient invalidates project cache cleanly', () => {
     const directClient = new GoogleDirectApiClient();
-    (directClient as any).memoryCache.set('test@example.com', {
-      data: { tier: 'pro' },
+    (directClient as any).projectCache.set('test@example.com', {
+      projectId: 'proj-test',
+      tierData: { tier: 'pro' },
       timestamp: Date.now()
     });
 
-    assert.ok((directClient as any).memoryCache.has('test@example.com'));
+    assert.ok((directClient as any).projectCache.has('test@example.com'));
     directClient.invalidateCache('test@example.com');
-    assert.strictEqual((directClient as any).memoryCache.has('test@example.com'), false);
+    assert.strictEqual((directClient as any).projectCache.has('test@example.com'), false);
 
-    (directClient as any).memoryCache.set('all@example.com', { data: {}, timestamp: Date.now() });
+    (directClient as any).projectCache.set('all@example.com', { projectId: 'proj-all', tierData: {}, timestamp: Date.now() });
     directClient.invalidateCache();
-    assert.strictEqual((directClient as any).memoryCache.size, 0);
+    assert.strictEqual((directClient as any).projectCache.size, 0);
     directClient.dispose();
   });
 

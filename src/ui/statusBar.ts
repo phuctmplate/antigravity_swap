@@ -11,6 +11,8 @@ export class StatusBarService implements vscode.Disposable {
   private lastIdeSyncAt = 0;
   private ideRefreshInFlight = false;
   private pendingIdeRefresh = false;
+  private hadForceRefreshForCurrentEmail = false;
+  private lastTriggeredLowKey?: string;
   private disposed = false;
   private idePollTimer?: NodeJS.Timeout;
   private stateRefreshTimer?: NodeJS.Timeout;
@@ -30,13 +32,20 @@ export class StatusBarService implements vscode.Disposable {
       this.accountService.onDidChangeState(() => {
         const activeEmail = this.accountService.getActiveAccount()?.email?.toLowerCase();
         const emailChanged = activeEmail !== this.lastTrackedEmail;
+        const needsPostStartupVerify = Boolean(
+          activeEmail &&
+          !this.hadForceRefreshForCurrentEmail &&
+          !this.accountService.isStartupSyncingState?.()
+        );
         if (emailChanged) {
           this.lastTrackedEmail = activeEmail;
           this.cachedIdeQuota = null;
           this.lastIdeSyncAt = 0;
+          this.hadForceRefreshForCurrentEmail = false;
+          this.lastTriggeredLowKey = undefined;
         }
         this.update();
-        if (emailChanged) {
+        if (emailChanged || needsPostStartupVerify) {
           if (this.stateRefreshTimer) {
             clearTimeout(this.stateRefreshTimer);
           }
@@ -89,6 +98,58 @@ export class StatusBarService implements vscode.Disposable {
     );
   }
 
+  private getIdeTargetPercentage(res: IdeActiveQuotaResult): number {
+    const target = this.accountService.getAutoSwitchTarget?.() ?? "instant";
+    if (target === "gemini") return res.geminiInstantPercentage;
+    if (target === "claude") return res.claudeInstantPercentage;
+    return res.accountInstantPercentage;
+  }
+
+  private handleIdeQuotaEvaluation(
+    prevSnapshot: IdeActiveQuotaResult | null,
+    nextSnapshot: IdeActiveQuotaResult,
+    fromForceRefresh: boolean
+  ): void {
+    if (this.accountService.isStartupSyncingState?.()) {
+      return;
+    }
+    const target = this.accountService.getAutoSwitchTarget?.() ?? "instant";
+    const threshold = this.accountService.getAutoSwitchThreshold?.() ?? EXTENSION_DEFAULTS.DEFAULT_LOW_QUOTA_THRESHOLD_PERCENT;
+    const nextPct = this.getIdeTargetPercentage(nextSnapshot);
+    const prevPct = prevSnapshot ? this.getIdeTargetPercentage(prevSnapshot) : undefined;
+
+    const observedOrganicDrop = Boolean(
+      !fromForceRefresh &&
+      this.hadForceRefreshForCurrentEmail &&
+      prevPct !== undefined &&
+      prevPct > threshold &&
+      nextPct <= threshold
+    );
+
+    if (fromForceRefresh) {
+      this.hadForceRefreshForCurrentEmail = true;
+    }
+
+    this.accountService.reportIdeQuotaSnapshot?.(nextSnapshot, {
+      fromForceRefresh,
+      observedOrganicDrop
+    });
+
+    if (nextPct > threshold) {
+      this.lastTriggeredLowKey = undefined;
+      return;
+    }
+
+    const canTrigger = fromForceRefresh || observedOrganicDrop;
+    if (canTrigger && this.accountService.isAutoSwitchEnabled?.()) {
+      const lowKey = `${nextSnapshot.email.toLowerCase()}:${target}:${threshold}`;
+      if (this.lastTriggeredLowKey !== lowKey) {
+        this.lastTriggeredLowKey = lowKey;
+        this.accountService.checkAutoSwitch?.().catch(() => {});
+      }
+    }
+  }
+
   public async refreshIdeQuota(): Promise<void> {
     if (this.disposed) return;
     if (this.ideRefreshInFlight) {
@@ -101,12 +162,16 @@ export class StatusBarService implements vscode.Disposable {
       if (!active) {
         this.cachedIdeQuota = null;
         this.lastIdeSyncAt = 0;
+        this.hadForceRefreshForCurrentEmail = false;
+        this.lastTriggeredLowKey = undefined;
         return;
       }
       const targetEmailLower = active.email.toLowerCase();
       if (this.cachedIdeQuota && this.cachedIdeQuota.email.toLowerCase() !== targetEmailLower) {
         this.cachedIdeQuota = null;
         this.lastIdeSyncAt = 0;
+        this.hadForceRefreshForCurrentEmail = false;
+        this.lastTriggeredLowKey = undefined;
       }
 
       // 1. Passive 5s RAM read from agy.exe (0 Google API calls).
@@ -125,18 +190,23 @@ export class StatusBarService implements vscode.Disposable {
           passiveRes.email.toLowerCase() === targetEmailLower &&
           this.hasIdeQuotaChanged(this.cachedIdeQuota, passiveRes)
         ) {
+          const prevSnapshot = this.cachedIdeQuota;
           this.cachedIdeQuota = passiveRes;
           this.lastIdeSyncAt = Date.now();
           updateSharedIdeQuotaCache(passiveRes, this.sharedCacheFilePath);
           this.update();
+          this.handleIdeQuotaEvaluation(prevSnapshot, passiveRes, false);
           return;
         }
       }
 
-      // 2. Fallback forced refresh only when initial cache is empty OR >= 20s focused (35s unfocused) passed with no organic change
+      // 2. Fallback forced refresh when cache is empty, post-startup verify is pending,
+      // or >= 20s focused (35s unfocused) passed with no organic change.
       const isFocused = vscode.window.state?.focused !== false;
       const ttlMs = isFocused ? EXTENSION_DEFAULTS.ACTIVE_FORCE_REFRESH_THRESHOLD_MS : 35000;
-      if (this.cachedIdeQuota && Date.now() - this.lastIdeSyncAt < ttlMs) {
+      const needsPostStartupForce =
+        !this.hadForceRefreshForCurrentEmail && !this.accountService.isStartupSyncingState?.();
+      if (this.cachedIdeQuota && !needsPostStartupForce && Date.now() - this.lastIdeSyncAt < ttlMs) {
         return;
       }
 
@@ -149,12 +219,14 @@ export class StatusBarService implements vscode.Disposable {
         return;
       }
       if (ideRes && ideRes.email.toLowerCase() === targetEmailLower) {
+        const prevSnapshot = this.cachedIdeQuota;
         const changed = this.hasIdeQuotaChanged(this.cachedIdeQuota, ideRes);
         this.cachedIdeQuota = ideRes;
         this.lastIdeSyncAt = ideRes.fetchedAt ?? Date.now();
         if (changed) {
           this.update();
         }
+        this.handleIdeQuotaEvaluation(prevSnapshot, ideRes, true);
       }
     } catch {
     } finally {

@@ -103,7 +103,8 @@ export class AccountQuotaSync {
   public async refreshAccountQuota(
     email: string,
     force = false,
-    skipSave = false
+    skipSave = false,
+    clearProjectCache = force && !skipSave
   ): Promise<void> {
     const accounts = this.ctx.getAccounts();
     const accIdx = accounts.findIndex((a) => a.email.toLowerCase() === email.toLowerCase());
@@ -120,7 +121,7 @@ export class AccountQuotaSync {
     }
     this.refreshingEmails.add(email);
     this.storage.renewRefreshLease();
-    if (force && typeof (this.quotaService as any)?.invalidateCache === 'function') {
+    if (clearProjectCache && typeof (this.quotaService as any)?.invalidateCache === 'function') {
       (this.quotaService as any).invalidateCache(email);
     }
 
@@ -296,7 +297,7 @@ export class AccountQuotaSync {
         await Promise.all(
           chunk.map(async (email) => {
             try {
-              await this.refreshAccountQuota(email, true, true);
+              await this.refreshAccountQuota(email, true, true, true);
             } catch (err) {
               console.warn(`[Antigravity Swap] Failed to refresh account ${email}:`, err);
             } finally {
@@ -368,13 +369,20 @@ export class AccountQuotaSync {
         ...otherEligible
       ];
 
-      // If not force (e.g. background startup), filter strictly to stale accounts (>= 30s)
+      // If not force (e.g. background startup), use shorter threshold for active account (30s) and relaxed threshold for standby accounts (3m)
+      const activeEmailLower = active?.email.toLowerCase();
       const accountsToRefresh = force
         ? orderedCandidates
-        : orderedCandidates.filter((acc) => this.isAccountStale(acc));
+        : orderedCandidates.filter((acc) => {
+            const threshold =
+              activeEmailLower && acc.email.toLowerCase() === activeEmailLower
+                ? EXTENSION_DEFAULTS.ACCOUNT_FRESHNESS_THRESHOLD_MS
+                : EXTENSION_DEFAULTS.STANDBY_FRESHNESS_THRESHOLD_MS;
+            return this.isAccountStale(acc, threshold);
+          });
 
       if (accountsToRefresh.length === 0) {
-        console.log('[Antigravity Swap] All accounts are fresh (< 30s). Skipping global network refresh.');
+        console.log('[Antigravity Swap] All accounts are fresh. Skipping global network refresh.');
         await this.ctx.reloadFromStorage();
         return;
       }
@@ -390,7 +398,7 @@ export class AccountQuotaSync {
         await Promise.all(
           chunk.map(async (acc) => {
             try {
-              await this.refreshAccountQuota(acc.email, true, true);
+              await this.refreshAccountQuota(acc.email, true, true, force);
             } catch (err) {
               console.warn(`[Antigravity Swap] Failed to refresh account ${acc.email}:`, err);
             } finally {
@@ -492,7 +500,9 @@ export class AccountQuotaSync {
         return tA - tB;
       });
 
-      const staleOtherEligible = otherEligible.filter((a) => this.isAccountStale(a));
+      const staleOtherEligible = otherEligible.filter((a) =>
+        this.isAccountStale(a, EXTENSION_DEFAULTS.STANDBY_FRESHNESS_THRESHOLD_MS)
+      );
       const backgroundChunk = staleOtherEligible.slice(0, backgroundBatchSize);
       accountsToRefresh.push(...backgroundChunk);
 
@@ -504,7 +514,7 @@ export class AccountQuotaSync {
         await Promise.all(
           accountsToRefresh.map(async (target) => {
             try {
-              await this.refreshAccountQuota(target.email, true, true);
+              await this.refreshAccountQuota(target.email, true, true, false);
             } catch (err) {
               console.warn(`[Antigravity Swap] Background refresh error for ${target.email}:`, err);
             }

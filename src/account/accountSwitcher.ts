@@ -12,7 +12,7 @@ export interface AccountSwitcherContext {
   setActiveEmail: (email: string | undefined) => void;
   setIdeSessionEmail?: (email: string | undefined) => void;
   notifyStateChange: () => void;
-  onPostSwitch?: (email: string) => void;
+  onPostSwitch?: (email: string, options?: { isManualOrForced?: boolean }) => void;
 }
 
 /**
@@ -443,7 +443,7 @@ export class AccountSwitcher {
       this.ctx.notifyStateChange();
 
       if (this.ctx.onPostSwitch) {
-        this.ctx.onPostSwitch(email);
+        this.ctx.onPostSwitch(email, { isManualOrForced: isManual || force });
       }
 
       if (!isSilent) {

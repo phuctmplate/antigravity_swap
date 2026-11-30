@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.1 (2026-11-30)
+
+- **Reliable Auto-Switch Verification**: Improved auto-switch quota cross-checking between IDE and API sources with stronger startup and multi-window safeguards.
+- **Lower API Traffic**: Reduced background polling and token refresh overhead to keep requests lightweight and responsive.
+- **Smarter Auto-Switch Loop Prevention**: Auto-switch no longer cycles repeatedly through the same depleted accounts. Each account is temporarily skipped after hitting the quota threshold, giving the full pool a fair turn before any account is retried.
+
 ## 3.1.0 (2026-11-27)
 
 - **Re-switch Active Account**: Added a `Re-switch` action for the active account to re-apply the current IDE session at any time.

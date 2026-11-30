@@ -505,8 +505,12 @@ export function enrichQuotaGroupsWithModels(
 export class GoogleDirectApiClient {
   private readonly agent: https.Agent;
   private lastRateLimitTimestamp = 0;
-  private memoryCache: Map<string, { data: any; timestamp: number }> = new Map();
-  private readonly cacheTtlMs = 45000;
+  private projectCache: Map<string, { projectId?: string; tierData: any; timestamp: number }> = new Map();
+  private readonly projectCacheTtlMs = 20 * 60 * 1000;
+
+  protected refreshAccessToken(refreshToken: string): Promise<string | undefined> {
+    return refreshGoogleAccessToken(refreshToken);
+  }
 
   constructor() {
     this.agent = new https.Agent({
@@ -519,13 +523,14 @@ export class GoogleDirectApiClient {
   }
 
   /**
-   * Invalidates cached quota for a specific email or all accounts.
+   * Invalidates cached project/tier metadata for a specific email or all accounts.
    */
   public invalidateCache(email?: string): void {
     if (email) {
-      this.memoryCache.delete(email.trim().toLowerCase());
+      const key = email.trim().toLowerCase();
+      this.projectCache.delete(key);
     } else {
-      this.memoryCache.clear();
+      this.projectCache.clear();
     }
   }
 
@@ -617,7 +622,7 @@ export class GoogleDirectApiClient {
     refreshToken?: string
   ): Promise<any> {
     let effEmail = email;
-    let effTimeoutMs = typeof timeoutMs === 'number' ? timeoutMs : 6000;
+    const effTimeoutMs = typeof timeoutMs === 'number' ? timeoutMs : 6000;
     let effRefreshToken = refreshToken;
 
     if (email && email.startsWith('1//') && !effRefreshToken) {
@@ -625,27 +630,7 @@ export class GoogleDirectApiClient {
       effEmail = undefined;
     }
 
-    const cacheKey = effEmail ? effEmail.trim().toLowerCase() : accessToken.slice(0, 20);
-
-    // 1. Check in-memory cache
-    const cached = this.memoryCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < this.cacheTtlMs) {
-      return cached.data;
-    }
-
-    let activeToken = accessToken;
-    if (effRefreshToken) {
-      try {
-        const fresh = await refreshGoogleAccessToken(effRefreshToken);
-        if (fresh) {
-          activeToken = fresh;
-        }
-      } catch {}
-    }
-
-    const result = await this.fetchViaDirectApi(activeToken, effEmail, effTimeoutMs, effRefreshToken);
-    this.memoryCache.set(cacheKey, { data: result, timestamp: Date.now() });
-    return result;
+    return this.fetchViaDirectApi(accessToken, effEmail, effTimeoutMs, effRefreshToken);
   }
 
   /**
@@ -664,74 +649,73 @@ export class GoogleDirectApiClient {
 
     const HOST_DAILY = 'daily-cloudcode-pa.googleapis.com';
     const HOST_PROD = 'cloudcode-pa.googleapis.com';
+    const projectCacheKey = email ? email.trim().toLowerCase() : undefined;
 
-    // 1. Query loadCodeAssist to determine user subscription tier and companion project (Daily primary, Prod fallback)
-    try {
-      const lcaDaily = await this.postJson(
-        HOST_DAILY,
-        '/v1internal:loadCodeAssist',
-        activeToken,
-        {
-          metadata: {
-            ide_type: 'ANTIGRAVITY',
-            ide_version: meta.ideVersion,
-            ide_name: meta.ideName
-          }
-        },
-        timeoutMs
-      );
-      if (lcaDaily) {
-        projectId = lcaDaily.cloudaicompanionProject;
-        tierData = { ...lcaDaily };
+    let tokenRefreshedOnce = false;
+    const isAuthErr = (err: any) =>
+      Boolean(err?.message && (err.message.includes('Authentication failed') || err.message.includes('401')));
+    const tryRefreshOnAuthError = async (err: any): Promise<boolean> => {
+      if (!isAuthErr(err) || tokenRefreshedOnce || !refreshToken) {
+        return false;
       }
-    } catch (lcaErr: any) {
-      if (lcaErr.message && (lcaErr.message.includes('Authentication failed') || lcaErr.message.includes('401'))) {
-        if (refreshToken) {
-          const fresh = await refreshGoogleAccessToken(refreshToken);
-          if (fresh) {
-            activeToken = fresh;
-            try {
-              const lcaRetry = await this.postJson(
-                HOST_DAILY,
-                '/v1internal:loadCodeAssist',
-                activeToken,
-                {
-                  metadata: {
-                    ide_type: 'ANTIGRAVITY',
-                    ide_version: meta.ideVersion,
-                    ide_name: meta.ideName
-                  }
-                },
-                timeoutMs
-              );
-              if (lcaRetry) {
-                projectId = lcaRetry.cloudaicompanionProject;
-                tierData = { ...lcaRetry };
-              }
-            } catch {}
-          }
+      tokenRefreshedOnce = true;
+      try {
+        const fresh = await this.refreshAccessToken(refreshToken);
+        if (fresh) {
+          activeToken = fresh;
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    // 1. Reuse cached projectId + tier metadata per email when fresh (< 20m), else query loadCodeAssist
+    const cachedProject = projectCacheKey ? this.projectCache.get(projectCacheKey) : undefined;
+    if (cachedProject && Date.now() - cachedProject.timestamp < this.projectCacheTtlMs) {
+      projectId = cachedProject.projectId;
+      tierData = { ...cachedProject.tierData };
+    } else {
+      const lcaBody = {
+        metadata: {
+          ide_type: 'ANTIGRAVITY',
+          ide_version: meta.ideVersion,
+          ide_name: meta.ideName
+        }
+      };
+
+      try {
+        const lcaDaily = await this.postJson(HOST_DAILY, '/v1internal:loadCodeAssist', activeToken, lcaBody, timeoutMs);
+        if (lcaDaily) {
+          projectId = lcaDaily.cloudaicompanionProject;
+          tierData = { ...lcaDaily };
+        }
+      } catch (lcaErr: any) {
+        if (await tryRefreshOnAuthError(lcaErr)) {
+          try {
+            const lcaRetry = await this.postJson(HOST_DAILY, '/v1internal:loadCodeAssist', activeToken, lcaBody, timeoutMs);
+            if (lcaRetry) {
+              projectId = lcaRetry.cloudaicompanionProject;
+              tierData = { ...lcaRetry };
+            }
+          } catch {}
+        }
+        if (!projectId && Object.keys(tierData).length === 0) {
+          try {
+            const lcaProd = await this.postJson(HOST_PROD, '/v1internal:loadCodeAssist', activeToken, lcaBody, timeoutMs);
+            if (lcaProd) {
+              projectId = lcaProd.cloudaicompanionProject;
+              tierData = { ...lcaProd };
+            }
+          } catch {}
         }
       }
-      if (!projectId && Object.keys(tierData).length === 0) {
-        try {
-          const lcaProd = await this.postJson(
-            HOST_PROD,
-            '/v1internal:loadCodeAssist',
-            activeToken,
-            {
-              metadata: {
-                ide_type: 'ANTIGRAVITY',
-                ide_version: meta.ideVersion,
-                ide_name: meta.ideName
-              }
-            },
-            timeoutMs
-          );
-          if (lcaProd) {
-            projectId = lcaProd.cloudaicompanionProject;
-            tierData = { ...lcaProd };
-          }
-        } catch {}
+
+      if (projectCacheKey && (projectId || Object.keys(tierData).length > 0)) {
+        this.projectCache.set(projectCacheKey, {
+          projectId,
+          tierData: { ...tierData },
+          timestamp: Date.now()
+        });
       }
     }
 
@@ -741,130 +725,88 @@ export class GoogleDirectApiClient {
     const modelsData: Record<string, any> = {};
 
     // 2. retrieveUserQuota: Source for real-time model consumption and reset times (Daily primary, Prod fallback)
-    try {
-      const rawQuotaDaily = await this.postJson(
-        HOST_DAILY,
-        '/v1internal:retrieveUserQuota',
-        activeToken,
-        body,
-        timeoutMs
-      );
-      if (rawQuotaDaily && rawQuotaDaily.buckets) {
-        for (const b of rawQuotaDaily.buckets) {
-          const mId = b.modelId || b.model || b.id || b.name;
-          if (mId) {
-            const frac = extractFraction(b);
-            const rTime = b.resetTime || b.quotaInfo?.resetTime || b.quotaResetUTCTimestamp;
-            modelsData[mId] = {
-              displayName: mId,
-              quotaInfo: {
-                remainingFraction: frac,
-                resetTime: rTime
-              }
-            };
-          }
+    const applyUserQuotaBuckets = (rawQuota: any) => {
+      if (!rawQuota || !rawQuota.buckets) return;
+      for (const b of rawQuota.buckets) {
+        const mId = b.modelId || b.model || b.id || b.name;
+        if (mId) {
+          const frac = extractFraction(b);
+          const rTime = b.resetTime || b.quotaInfo?.resetTime || b.quotaResetUTCTimestamp;
+          modelsData[mId] = {
+            displayName: mId,
+            quotaInfo: {
+              remainingFraction: frac,
+              resetTime: rTime
+            }
+          };
         }
       }
-    } catch {
-      try {
-        const rawQuotaProd = await this.postJson(
-          HOST_PROD,
-          '/v1internal:retrieveUserQuota',
-          activeToken,
-          body,
-          timeoutMs
-        );
-        if (rawQuotaProd && rawQuotaProd.buckets) {
-          for (const b of rawQuotaProd.buckets) {
-            const mId = b.modelId || b.model || b.id || b.name;
-            if (mId) {
-              const frac = extractFraction(b);
-              const rTime = b.resetTime || b.quotaInfo?.resetTime || b.quotaResetUTCTimestamp;
-              modelsData[mId] = {
-                displayName: mId,
-                quotaInfo: {
-                  remainingFraction: frac,
-                  resetTime: rTime
-                }
-              };
-            }
-          }
-        }
-      } catch {}
+    };
+
+    try {
+      applyUserQuotaBuckets(await this.postJson(HOST_DAILY, '/v1internal:retrieveUserQuota', activeToken, body, timeoutMs));
+    } catch (qErr: any) {
+      if (await tryRefreshOnAuthError(qErr)) {
+        try {
+          applyUserQuotaBuckets(await this.postJson(HOST_DAILY, '/v1internal:retrieveUserQuota', activeToken, body, timeoutMs));
+        } catch {}
+      }
+      if (Object.keys(modelsData).length === 0) {
+        try {
+          applyUserQuotaBuckets(await this.postJson(HOST_PROD, '/v1internal:retrieveUserQuota', activeToken, body, timeoutMs));
+        } catch {}
+      }
     }
 
     // 3. retrieveUserQuotaSummary: Authoritative group buckets for all accounts (Daily primary, Prod fallback)
     let groupsData: any = null;
     try {
-      groupsData = await this.postJson(
-        HOST_DAILY,
-        '/v1internal:retrieveUserQuotaSummary',
-        activeToken,
-        body,
-        timeoutMs
-      );
-    } catch {
-      if (projectId) {
+      groupsData = await this.postJson(HOST_DAILY, '/v1internal:retrieveUserQuotaSummary', activeToken, body, timeoutMs);
+    } catch (sErr: any) {
+      if (await tryRefreshOnAuthError(sErr)) {
         try {
-          groupsData = await this.postJson(
-            HOST_DAILY,
-            '/v1internal:retrieveUserQuotaSummary',
-            activeToken,
-            {},
-            timeoutMs
-          );
+          groupsData = await this.postJson(HOST_DAILY, '/v1internal:retrieveUserQuotaSummary', activeToken, body, timeoutMs);
+        } catch {}
+      }
+      if (!groupsData && projectId) {
+        try {
+          groupsData = await this.postJson(HOST_DAILY, '/v1internal:retrieveUserQuotaSummary', activeToken, {}, timeoutMs);
         } catch {}
       }
       if (!groupsData) {
         try {
-          groupsData = await this.postJson(
-            HOST_PROD,
-            '/v1internal:retrieveUserQuotaSummary',
-            activeToken,
-            body,
-            timeoutMs
-          );
+          groupsData = await this.postJson(HOST_PROD, '/v1internal:retrieveUserQuotaSummary', activeToken, body, timeoutMs);
         } catch {}
       }
     }
 
     // 4. fetchAvailableModels: Model labels, display names, and fallback model quotas (Daily primary, Prod fallback)
-    try {
-      const famDaily = await this.postJson(
-        HOST_DAILY,
-        '/v1internal:fetchAvailableModels',
-        activeToken,
-        body,
-        timeoutMs
-      );
-      if (famDaily && famDaily.models) {
-        for (const [id, m] of Object.entries<any>(famDaily.models)) {
-          if (modelsData[id]) {
-            modelsData[id].displayName = m.displayName || m.label || id;
-          } else {
-            modelsData[id] = m;
-          }
+    const applyAvailableModels = (fam: any) => {
+      if (!fam || !fam.models) return;
+      for (const [id, m] of Object.entries<any>(fam.models)) {
+        if (modelsData[id]) {
+          modelsData[id].displayName = m.displayName || m.label || id;
+        } else {
+          modelsData[id] = m;
         }
       }
-    } catch {
-      try {
-        const famProd = await this.postJson(
-          HOST_PROD,
-          '/v1internal:fetchAvailableModels',
-          activeToken,
-          body,
-          timeoutMs
-        );
-        if (famProd && famProd.models) {
-          for (const [id, m] of Object.entries<any>(famProd.models)) {
-            if (modelsData[id]) {
-              modelsData[id].displayName = m.displayName || m.label || id;
-            } else {
-              modelsData[id] = m;
-            }
-          }
-        }
-      } catch {}
+    };
+
+    try {
+      applyAvailableModels(await this.postJson(HOST_DAILY, '/v1internal:fetchAvailableModels', activeToken, body, timeoutMs));
+    } catch (fErr: any) {
+      let recovered = false;
+      if (await tryRefreshOnAuthError(fErr)) {
+        try {
+          applyAvailableModels(await this.postJson(HOST_DAILY, '/v1internal:fetchAvailableModels', activeToken, body, timeoutMs));
+          recovered = true;
+        } catch {}
+      }
+      if (!recovered) {
+        try {
+          applyAvailableModels(await this.postJson(HOST_PROD, '/v1internal:fetchAvailableModels', activeToken, body, timeoutMs));
+        } catch {}
+      }
     }
 
     const groups: any[] = groupsData?.response?.groups || groupsData?.groups || [];
@@ -971,7 +913,7 @@ export class GoogleDirectApiClient {
   }
 
   public dispose(): void {
-    this.memoryCache.clear();
+    this.projectCache.clear();
     this.agent.destroy();
   }
 }
