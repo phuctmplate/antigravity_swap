@@ -12,6 +12,9 @@
 - **Background Periodic Heartbeat / Polling**: Background quota refreshes (periodic timer ticks, distributed lease polling) MUST run **100% silently** without triggering any in-UI toast or IDE popup notifications. Quota data updates state quietly in memory and propagates via `stateUpdate`.
 - **External & Background Auto-Switch Actions**: Critical events triggered outside the Webview (such as background automatic account switches when an account runs out of quota, Command Palette commands `Ctrl+Shift+P`, Status Bar item clicks, or external IDE authentication session changes) MUST use **native IDE notifications** (`vscode.window.showInformationMessage`, `showWarningMessage`, `showErrorMessage`).
 
+## Documentation & Architecture Continuity
+- **Keep [ARCHITECTURE.md](ARCHITECTURE.md) Up to Date**: Consult `ARCHITECTURE.md` at the start of tasks to quickly review existing features, tier rules, caching cadences, and core flows. Whenever any feature, flow, constant cadence, tier rule, or UI behavior is added, modified, or removed, update `ARCHITECTURE.md` cleanly in the same change set so it always reflects the live codebase.
+
 ## Language & Localization Standards
 - **100% English Codebase**: All source code, user-facing UI strings, toast notifications, dialog prompts, console logs, docstrings, and comments MUST be written strictly in **English**. Never mix Vietnamese or non-English text into code or resources.
 

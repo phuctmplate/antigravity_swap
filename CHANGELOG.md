@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.2 (2026-12-01)
+
+- **Accurate Free-Tier Quota Reading**: Fixed Free-tier quota polling so remaining balances reflect real-time usage instead of always appearing at 100%.
+- **Accurate Plan & Model Filtering**: Excluded disabled or unsubscribed models from account cards, quota breakdowns, and capacity calculations so accounts accurately reflect only their active model pools.
+- **Google AI Plus Tier Support**: Added recognition, weighting, and filtering support for `Google AI Plus` accounts alongside Free, Pro, Ultra, and Enterprise plans.
+- **Cleaner UI & Notifications**: Simplified the auto-switch failure alert and hid inactive model family cards from the header, account cards, and status bar.
+
 ## 3.1.1 (2026-11-30)
 
 - **Reliable Auto-Switch Verification**: Improved auto-switch quota cross-checking between IDE and API sources with stronger startup and multi-window safeguards.
