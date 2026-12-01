@@ -145,12 +145,10 @@ export class AccountAutoSwitcher {
   public getAccountTargetQuota(account: AccountInfo, target: AutoSwitchTarget = 'instant'): number {
     const isFree = !account.tierBadge || account.tierBadge === 'STANDARD FREE' || account.accountType?.toLowerCase().includes('free') === true;
     const quotas = account.quotas || [];
-    // Weekly quotas strictly exclude Argon (Argon is not counted towards target/average quotas)
     const weeklyQuotas = quotas.filter((q) =>
       q.windowType === 'weekly' &&
       !q.disabled &&
-      q.percentage >= 0 &&
-      !((q.id || '') + ' ' + (q.displayName || '') + ' ' + (q.groupName || '')).toLowerCase().includes('argon')
+      q.percentage >= 0
     );
     // 5h quotas only relevant for paid tiers
     const fiveHourQuotas = isFree ? [] : quotas.filter((q) => q.windowType === '5h' && !q.disabled && q.percentage >= 0);
@@ -277,15 +275,14 @@ export class AccountAutoSwitcher {
   }
 
   /**
-   * Resolves the weekly reserve percentage for the requested target, excluding Argon.
+   * Resolves the weekly reserve percentage for the requested target.
    */
   public getAccountTargetWeeklyQuota(account: AccountInfo, target: AutoSwitchTarget = 'instant'): number {
     const quotas = account.quotas || [];
     const weeklyQuotas = quotas.filter((q) =>
       q.windowType === 'weekly' &&
       !q.disabled &&
-      q.percentage >= 0 &&
-      !((q.id || '') + ' ' + (q.displayName || '') + ' ' + (q.groupName || '')).toLowerCase().includes('argon')
+      q.percentage >= 0
     );
 
     const geminiGroup = account.geminiGroup || account.quotaGroups?.find((g) => g.id === 'gemini' || g.name.toLowerCase().includes('gemini'));
@@ -656,13 +653,7 @@ export class AccountAutoSwitcher {
               ? `[Antigravity Swap] Auto-Switch: Stopped after ${attempts} failed candidate attempt(s).`
               : `[Antigravity Swap] Auto-Switch: No healthy standby accounts available for ${targetLabel}.`;
 
-            vscode.window.showErrorMessage(msg, 'Add Account', 'Open Dashboard').then(async (selection) => {
-              if (selection === 'Add Account') {
-                await this.ctx.addAccountViaOAuth();
-              } else if (selection === 'Open Dashboard') {
-                await vscode.commands.executeCommand('antigravitySwap.openDashboard');
-              }
-            });
+            vscode.window.showErrorMessage(msg);
           }
         }
       } else {

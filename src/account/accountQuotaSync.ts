@@ -64,7 +64,6 @@ export class AccountQuotaSync {
       quotaGroups: res.quotaGroups,
       geminiGroup: res.geminiGroup,
       claudeGptGroup: res.claudeGptGroup,
-      argonGroup: res.argonGroup,
       averageQuotaPercentage: res.averagePercentage,
       fiveHourQuotaPercentage: res.fiveHourPercentage,
       weeklyQuotaPercentage: res.weeklyPercentage,
@@ -249,7 +248,6 @@ export class AccountQuotaSync {
           quotaGroups: ref.quotaGroups,
           geminiGroup: ref.geminiGroup,
           claudeGptGroup: ref.claudeGptGroup,
-          argonGroup: ref.argonGroup,
           averageQuotaPercentage: ref.averageQuotaPercentage,
           fiveHourQuotaPercentage: ref.fiveHourQuotaPercentage,
           weeklyQuotaPercentage: ref.weeklyQuotaPercentage,
@@ -369,7 +367,7 @@ export class AccountQuotaSync {
         ...otherEligible
       ];
 
-      // If not force (e.g. background startup), use shorter threshold for active account (30s) and relaxed threshold for standby accounts (3m)
+      // If not force (e.g. background startup), use shorter threshold for active account (30s) and relaxed threshold for standby accounts (2m)
       const activeEmailLower = active?.email.toLowerCase();
       const accountsToRefresh = force
         ? orderedCandidates

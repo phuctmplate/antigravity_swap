@@ -54,9 +54,8 @@ export const AccountCard: React.FC<AccountCardProps> = ({
   const isProOrAbove = !isFree;
 
   // Group resolution
-  const geminiGroup = account.geminiGroup || account.quotaGroups?.find((g) => g.id === 'gemini' || (g.name.toLowerCase().includes('gemini') && !g.name.toLowerCase().includes('argon')));
+  const geminiGroup = account.geminiGroup || account.quotaGroups?.find((g) => g.id === 'gemini' || g.name.toLowerCase().includes('gemini'));
   const claudeGptGroup = account.claudeGptGroup || account.quotaGroups?.find((g) => g.id === 'claude_gpt' || g.name.toLowerCase().includes('claude') || g.name.toLowerCase().includes('gpt'));
-  const argonGroup = isPro ? (account.argonGroup || account.quotaGroups?.find((g) => g.id === 'argon' || g.name.toLowerCase().includes('argon'))) : undefined;
 
   const quotas = account.quotas || [];
   // 5h quotas only exist for paid tiers (Free tier strictly has no 5h bucket)
@@ -81,41 +80,27 @@ export const AccountCard: React.FC<AccountCardProps> = ({
     return b;
   };
 
-  // Gemini buckets: Free tier strictly has no 5h bucket (exclude Argon on Pro)
-  const isArgonQuota = (q: any) => (q.groupName || '').toLowerCase().includes('argon') || (q.id + ' ' + q.displayName).toLowerCase().includes('argon');
+  // Gemini buckets: Free tier strictly has no 5h bucket
   const gemini5h = isFree
     ? undefined
     : resolveBucket(
         geminiGroup?.fiveHour ||
-        fiveHourQuotas.find((q) => (!isPro || !isArgonQuota(q)) && (q.displayName.toLowerCase().includes('gemini') || q.displayName.toLowerCase().includes('flash')))
+        fiveHourQuotas.find((q) => q.displayName.toLowerCase().includes('gemini') || q.displayName.toLowerCase().includes('flash') || q.displayName.toLowerCase().includes('argon'))
       );
   const geminiWeekly = resolveBucket(
     geminiGroup?.weekly ||
-    weeklyQuotas.find((q) => (!isPro || !isArgonQuota(q)) && (q.displayName.toLowerCase().includes('gemini') || q.displayName.toLowerCase().includes('pro')))
+    weeklyQuotas.find((q) => q.displayName.toLowerCase().includes('gemini') || q.displayName.toLowerCase().includes('pro') || q.displayName.toLowerCase().includes('argon'))
   );
 
   // Claude & GPT buckets: Free tier strictly has no 5h bucket
   const claude5h = isFree ? undefined : resolveBucket(claudeGptGroup?.fiveHour || fiveHourQuotas.find((q) => q.displayName.toLowerCase().includes('claude') || q.displayName.toLowerCase().includes('gpt')));
   const claudeWeekly = resolveBucket(claudeGptGroup?.weekly || weeklyQuotas.find((q) => q.displayName.toLowerCase().includes('claude') || q.displayName.toLowerCase().includes('gpt')));
 
-  // Argon bucket: Dedicated weekly-only bucket on Pro plan (merged into Gemini bucket on Ultra)
-  // Only rendered if the account's Pro plan actually includes an active, available Argon bucket
-  const isArgonGroupAvailable = Boolean(
-    isPro &&
-    argonGroup?.weekly &&
-    !argonGroup.weekly.disabled &&
-    argonGroup.weekly.percentage >= 0
-  );
-  const argonWeekly = isArgonGroupAvailable
-    ? resolveBucket(argonGroup?.weekly || argonGroup?.buckets?.[0])
-    : undefined;
-
   // Validity checks for buckets
   const validGemini5h = gemini5h && !gemini5h.disabled && gemini5h.percentage >= 0;
   const validGeminiWk = geminiWeekly && !geminiWeekly.disabled && geminiWeekly.percentage >= 0;
   const validClaude5h = claude5h && !claude5h.disabled && claude5h.percentage >= 0;
   const validClaudeWk = claudeWeekly && !claudeWeekly.disabled && claudeWeekly.percentage >= 0;
-  const validArgonWk = Boolean(argonWeekly && !argonWeekly.disabled && argonWeekly.percentage >= 0);
 
   // Instant quota calculations
   let geminiInstant: number | undefined;
@@ -426,6 +411,11 @@ export const AccountCard: React.FC<AccountCardProps> = ({
                     PRO
                   </Badge>
                 )}
+                {account.tierBadge === 'PLUS' && (
+                  <Badge variant="info" className="text-[8px] px-1 py-0 font-bold bg-sky-500/15 text-sky-400 border-sky-500/30">
+                    PLUS
+                  </Badge>
+                )}
                 {isFree && (
                   <Badge variant="outline" className="text-[8px] px-1 py-0 font-bold text-muted-foreground border-border/70 bg-muted/30">
                     FREE
@@ -477,7 +467,7 @@ export const AccountCard: React.FC<AccountCardProps> = ({
           </div>
         </div>
 
-        {/* Quota Section: Separate Gemini, Argon (on Pro), and Claude & GPT */}
+        {/* Quota Section: Separate Gemini and Claude & GPT */}
         <div className="mt-1 mb-2 flex-1 flex flex-col gap-2">
           {isBanned ? (
             <div className="text-[10px] font-medium text-destructive py-1 flex items-center gap-1">
@@ -500,9 +490,6 @@ export const AccountCard: React.FC<AccountCardProps> = ({
                     <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
                     Gemini Models
                   </span>
-                  {isFree && (
-                    <span className="text-[9px] text-muted-foreground font-medium">Free Tier</span>
-                  )}
                 </div>
 
                 {/* Gemini Instant Quota Slot (Always rendered) */}
@@ -528,8 +515,8 @@ export const AccountCard: React.FC<AccountCardProps> = ({
 
                 {/* Gemini Sub-Windows Container (Always rendered) */}
                 <div className="flex flex-col gap-1.5 pt-1.5 border-t border-border/30 mt-0.5">
-                  {/* Gemini 5h Window Slot (Only rendered for non-Free tiers) */}
-                  {!isFree && (
+                  {/* Gemini 5h Window Slot (Only rendered for Pro+ tiers or Plus if a genuine 5h bucket is present) */}
+                  {(!isFree && !(account.tierBadge === 'PLUS' && !validGemini5h)) && (
                     <div className="flex flex-col gap-0.5">
                       <div
                         className="flex items-center justify-between text-[9px] text-muted-foreground hover:text-foreground/90 transition-colors"
@@ -592,16 +579,14 @@ export const AccountCard: React.FC<AccountCardProps> = ({
                 </div>
               </div>
 
-              {/* Group 2: Claude & GPT Models */}
+              {/* Group 2: Claude & GPT Models (only rendered if this account's subscription includes an active C&G pool) */}
+              {Boolean(claudeGptGroup || validClaudeWk || validClaude5h) && (
               <div className="flex flex-col gap-1 rounded-md bg-accent/25 p-1.5 border border-border/40">
                 <div className="flex items-center justify-between text-[10px]">
                   <span className="font-semibold text-foreground flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                     Claude & GPT
                   </span>
-                  {isFree && (
-                    <span className="text-[9px] text-muted-foreground font-medium">Free Tier</span>
-                  )}
                 </div>
 
                 {/* Claude & GPT Instant Quota Slot (Always rendered) */}
@@ -690,47 +675,6 @@ export const AccountCard: React.FC<AccountCardProps> = ({
                   </div>
                 </div>
               </div>
-
-              {/* Group 3 (Pro Plan Only): Argon Models - only rendered if the account's Pro plan actually includes Argon */}
-              {Boolean(isPro && argonWeekly && validArgonWk) && (
-                <div className="flex flex-col gap-1 rounded-md bg-accent/25 p-1.5 border border-border/40">
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="font-semibold text-foreground flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-violet-500" />
-                      Argon Models
-                    </span>
-                  </div>
-
-                  {/* Argon Weekly Window Slot */}
-                  <div className="flex flex-col gap-0.5">
-                    <div
-                      className="flex items-center justify-between text-[9px] text-muted-foreground hover:text-foreground/90 transition-colors"
-                      title={validArgonWk ? `Argon Weekly: ${argonWeekly.percentage}% ${bucketNote(argonWeekly)}` : 'Argon Weekly limit: No data'}
-                    >
-                      <span className="flex items-center gap-1 min-w-0">
-                        <Calendar className={cn("w-2.5 h-2.5 shrink-0", validArgonWk ? "text-violet-400" : "text-muted-foreground/40")} />
-                        <span className={cn("font-medium", validArgonWk ? "text-foreground/80" : "text-muted-foreground/50")}>Weekly</span>
-                      </span>
-                      <div className="flex items-center gap-1.5 shrink-0 font-mono text-[9px]">
-                        {validArgonWk && getCountdown(argonWeekly) && (
-                          <span className="text-muted-foreground/80 font-normal">
-                            {getCountdown(argonWeekly)!.toLowerCase().includes('ready') ? 'resets 6d 23h' : `resets ${getCountdown(argonWeekly)}`}
-                          </span>
-                        )}
-                        {validArgonWk && getCountdown(argonWeekly) && <span className="text-muted-foreground/50 font-normal">•</span>}
-                        <span className={cn("font-bold", validArgonWk ? getTextColor(argonWeekly.percentage) : "text-muted-foreground")}>
-                          {validArgonWk ? `${argonWeekly.percentage}%` : '-%'}
-                        </span>
-                      </div>
-                    </div>
-                    <DashedProgress
-                      value={validArgonWk ? argonWeekly.percentage : 0}
-                      disabled={!validArgonWk || argonWeekly.disabled}
-                      indicatorClassName={validArgonWk ? getFillClass(argonWeekly.percentage) : "bg-transparent"}
-                      className="h-1.5 w-full"
-                    />
-                  </div>
-                </div>
               )}
             </>
           )}

@@ -76,9 +76,7 @@ export class AccountStorage {
       let accModified = false;
       let geminiGroup = acc.geminiGroup;
       let claudeGptGroup = acc.claudeGptGroup;
-      let argonGroup = acc.argonGroup;
       let statusMessage = acc.statusMessage;
-      const isPro = acc.tierBadge === 'PRO' || acc.tierBadge === 'AI PREMIUM';
 
       const normalizeBucket = (b?: any) => {
         if (!b) return b;
@@ -121,22 +119,6 @@ export class AccountStorage {
         }
       }
 
-      if (!isPro && argonGroup) {
-        argonGroup = undefined;
-        accModified = true;
-      } else if (isPro && argonGroup) {
-        const newWk = normalizeBucket(argonGroup.weekly);
-        if (argonGroup.fiveHour !== undefined || newWk !== argonGroup.weekly) {
-          accModified = true;
-          argonGroup = {
-            ...argonGroup,
-            fiveHour: undefined,
-            weekly: newWk,
-            buckets: [newWk].filter(Boolean)
-          };
-        }
-      }
-
       if (accModified) {
         const gWk = geminiGroup?.weekly?.percentage;
         const cWk = claudeGptGroup?.weekly?.percentage;
@@ -173,7 +155,6 @@ export class AccountStorage {
           ...acc,
           geminiGroup,
           claudeGptGroup,
-          argonGroup,
           weeklyQuotaPercentage: weeklyPercentage,
           fiveHourQuotaPercentage: fiveHourPercentage,
           averageQuotaPercentage: weeklyPercentage ?? fiveHourPercentage ?? acc.averageQuotaPercentage,

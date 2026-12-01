@@ -183,7 +183,7 @@ describe('AccountQuotaSync Staggered Carousel and External Activity Suite', () =
       makeMockAccount('active@example.com', { isActive: true, lastRefreshedAt: new Date(Date.now() - 40000).toISOString() }),
       makeMockAccount('standby1@example.com', { lastRefreshedAt: new Date(Date.now() - 240000).toISOString() }),
       makeMockAccount('standby2@example.com', { lastRefreshedAt: new Date(Date.now() - 200000).toISOString() }),
-      makeMockAccount('standby3@example.com', { lastRefreshedAt: new Date(Date.now() - 60000).toISOString() }) // fresh standby (< 3m)
+      makeMockAccount('standby3@example.com', { lastRefreshedAt: new Date(Date.now() - 60000).toISOString() }) // fresh standby (< 2m)
     ];
 
     const mockCtx = {
@@ -213,7 +213,7 @@ describe('AccountQuotaSync Staggered Carousel and External Activity Suite', () =
     assert.ok(refreshed.includes('active@example.com'), 'Active stale account must be refreshed');
     assert.ok(refreshed.includes('standby1@example.com'), 'Oldest stale standby must be refreshed in batch');
     assert.ok(refreshed.includes('standby2@example.com'), 'Second oldest stale standby must be refreshed in batch');
-    assert.strictEqual(refreshed.includes('standby3@example.com'), false, 'Fresh standby (< 3m) must not be refreshed');
+    assert.strictEqual(refreshed.includes('standby3@example.com'), false, 'Fresh standby (< 2m) must not be refreshed');
   });
 
   it('detects external activity when standby account quota drops on another device', async () => {

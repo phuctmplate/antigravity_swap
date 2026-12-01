@@ -3,7 +3,7 @@ import { OverallQuotaSummary, Account } from '../types';
 import { Card, CardContent } from './ui/card';
 import { Badge } from './ui/badge';
 import { Progress, DashedProgress } from './ui/progress';
-import { Clock, Calendar, Users, ShieldCheck, Sparkles, Zap, HelpCircle } from 'lucide-react';
+import { Clock, Calendar, Users, ShieldCheck, Zap, HelpCircle } from 'lucide-react';
 import { quotaFillClass, quotaTextClass, quotaStrokeColor, calculateModulatedInstantQuota, SAFE_WEEKLY_THRESHOLDS } from '../lib/quota';
 import { LogoIcon } from './LogoIcon';
 import { InstantConceptModal } from './InstantConceptModal';
@@ -56,6 +56,8 @@ export const Header: React.FC<HeaderProps> = ({ overall, accounts, appVersion })
       : hasPro && claude5h != null
         ? claude5h
         : claudeWk);
+
+  const hasClaudePool = claudeInstant != null || claude5h != null || claudeWk != null;
 
   return (
     <div className="@container flex flex-col gap-2.5 mb-3">
@@ -191,18 +193,12 @@ export const Header: React.FC<HeaderProps> = ({ overall, accounts, appVersion })
               <ShieldCheck className="w-3 h-3" />
               <span>{healthyCount} Healthy</span>
             </Badge>
-            {hasPro && (
-              <Badge variant="pro" className="gap-1 text-[10px] py-0.5 px-2">
-                <Sparkles className="w-3 h-3 text-purple-700 dark:text-purple-300" />
-                <span>{overall.proAccountsCount} Pro</span>
-              </Badge>
-            )}
           </div>
         </CardContent>
       </Card>
 
       {/* Separated Gemini and Claude & GPT Overall Cards - Responsively wraps to 1 column when screen/container < 340px */}
-      <div className="grid grid-cols-1 @[340px]:grid-cols-2 gap-2">
+      <div className={cn("grid grid-cols-1 gap-2", hasClaudePool && "@[340px]:grid-cols-2")}>
         {/* Gemini Models Card */}
         <Card className="bg-card/70 border-border/80">
           <CardContent className="flex flex-col gap-1.5 p-2.5">
@@ -295,7 +291,8 @@ export const Header: React.FC<HeaderProps> = ({ overall, accounts, appVersion })
           </CardContent>
         </Card>
 
-        {/* Claude & GPT Models Card */}
+        {/* Claude & GPT Models Card (only rendered when at least one account includes an active C&G pool) */}
+        {hasClaudePool && (
         <Card className="bg-card/70 border-border/80">
           <CardContent className="flex flex-col gap-1.5 p-2.5">
             <div className="flex items-center justify-between">
@@ -386,6 +383,7 @@ export const Header: React.FC<HeaderProps> = ({ overall, accounts, appVersion })
             )}
           </CardContent>
         </Card>
+        )}
       </div>
     </div>
   );

@@ -25,67 +25,14 @@ export const ModelQuotas: React.FC<ModelQuotasProps> = ({
 
   const isBanned = targetAcc.isBanned || targetAcc.status === 'banned';
   const isAuthFailed = targetAcc.status === 'auth_failed' || Boolean(targetAcc.needsReauth);
-  const isFree = !targetAcc.tierBadge || targetAcc.tierBadge === 'STANDARD FREE';
-  const isPro = targetAcc.tierBadge === 'PRO' || targetAcc.tierBadge === 'AI PREMIUM';
-  const isUltra = targetAcc.tierBadge === 'ULTRA' || targetAcc.tierBadge === 'ENTERPRISE';
 
-  const isArgonModel = (q: { id?: string; displayName?: string; groupName?: string }) => {
-    const s = ((q.id || '') + ' ' + (q.displayName || '') + ' ' + (q.groupName || '')).toLowerCase();
-    return s.includes('argon');
-  };
-
-  const hasAvailableArgon = Boolean(
-    isPro &&
-    targetAcc.argonGroup?.weekly &&
-    !targetAcc.argonGroup.weekly.disabled &&
-    targetAcc.argonGroup.weekly.percentage >= 0
-  );
-
-  // Build effective model list with tier-aware Argon handling:
-  // - Free tier: Argon is never available
-  // - Pro tier: Argon is in its own dedicated weekly-only bucket ('Argon Models') ONLY if available
-  // - Ultra tier: Argon is merged into 'Gemini Models'
-  const rawQuotas = (targetAcc.quotas || []).filter((q) => {
-    if (isFree && isArgonModel(q)) return false;
-    if (isPro && !hasAvailableArgon && isArgonModel(q)) return false;
-    if (q.disabled && isArgonModel(q)) return false;
+  // Filter out models ending with -disabled / _disabled or disabled without a quota reset (not included in current plan)
+  const quotas: ModelQuota[] = (targetAcc.quotas || []).filter((q) => {
+    const idLower = (q.id || '').toLowerCase();
+    if (idLower.endsWith('-disabled') || idLower.endsWith('_disabled')) return false;
+    if (q.disabled && !q.resetTime) return false;
     return true;
   });
-  const quotas: ModelQuota[] = [...rawQuotas];
-
-  if (!isFree && quotas.length > 0 && !quotas.some((q) => isArgonModel(q))) {
-    if (hasAvailableArgon) {
-      const argonWk = targetAcc.argonGroup!.weekly!;
-      quotas.push({
-        id: 'gemini-4-argon',
-        displayName: 'Gemini 4 Argon',
-        groupName: 'Argon Models',
-        description: argonWk.description || 'Dedicated weekly quota bucket for Argon on Pro plan',
-        remainingFraction: argonWk.remainingFraction,
-        percentage: argonWk.percentage,
-        resetTime: argonWk.resetTime,
-        resetCountdown: argonWk.resetCountdown,
-        windowType: 'weekly',
-        windowLabel: 'Weekly Quota',
-        disabled: false
-      });
-    } else if (isUltra) {
-      const gemWk = targetAcc.geminiGroup?.weekly || targetAcc.geminiGroup?.fiveHour;
-      quotas.unshift({
-        id: 'gemini-4-argon',
-        displayName: 'Gemini 4 Argon',
-        groupName: 'Gemini Models',
-        description: gemWk?.description || 'Merged into Gemini Models bucket on Ultra plan',
-        remainingFraction: gemWk ? gemWk.remainingFraction : 1.0,
-        percentage: gemWk ? gemWk.percentage : 100,
-        resetTime: gemWk?.resetTime,
-        resetCountdown: gemWk?.resetCountdown,
-        windowType: 'weekly',
-        windowLabel: 'Weekly Quota',
-        disabled: gemWk?.disabled ?? false
-      });
-    }
-  }
 
   const quotaLabel = (q: { displayName?: string; id?: string }) => q.displayName || q.id || 'Unknown model';
 
@@ -98,9 +45,7 @@ export const ModelQuotas: React.FC<ModelQuotasProps> = ({
 
   const isSelectedActive = activeAccount && selectedAccount && activeAccount.email === selectedAccount.email;
 
-  const groupTitles = hasAvailableArgon
-    ? ['Gemini Models', 'Claude and GPT models', 'Argon Models']
-    : ['Gemini Models', 'Claude and GPT models'];
+  const groupTitles = ['Gemini Models', 'Claude and GPT models'];
 
   return (
     <div className="flex flex-col gap-2">
@@ -157,38 +102,28 @@ export const ModelQuotas: React.FC<ModelQuotasProps> = ({
         <div className="flex flex-col gap-4">
           {groupTitles.map((groupTitle) => {
             const isGem = groupTitle === 'Gemini Models';
-            const isArgonGroup = groupTitle === 'Argon Models';
             const groupModels = filteredQuotas.filter((q) => {
               const gName = (q.groupName || '').toLowerCase();
-              const qIsArgon = isArgonModel(q);
-              if (isArgonGroup) {
-                return qIsArgon;
-              }
               if (isGem) {
-                if (isPro && qIsArgon) return false;
                 return (
-                  (isUltra && qIsArgon) ||
                   gName.includes('gemini') ||
+                  gName.includes('argon') ||
                   q.displayName.toLowerCase().includes('gemini') ||
-                  q.displayName.toLowerCase().includes('flash')
+                  q.displayName.toLowerCase().includes('flash') ||
+                  q.displayName.toLowerCase().includes('argon')
                 );
               }
               return (
-                !qIsArgon &&
-                (gName.includes('claude') ||
-                  gName.includes('gpt') ||
-                  q.displayName.toLowerCase().includes('claude') ||
-                  q.displayName.toLowerCase().includes('gpt'))
+                gName.includes('claude') ||
+                gName.includes('gpt') ||
+                q.displayName.toLowerCase().includes('claude') ||
+                q.displayName.toLowerCase().includes('gpt')
               );
             });
 
             if (groupModels.length === 0) return null;
 
-            const dotClass = isArgonGroup
-              ? 'bg-violet-500'
-              : isGem
-                ? 'bg-blue-500'
-                : 'bg-amber-500';
+            const dotClass = isGem ? 'bg-blue-500' : 'bg-amber-500';
 
             return (
               <div key={groupTitle} className="flex flex-col gap-1.5">
@@ -202,9 +137,7 @@ export const ModelQuotas: React.FC<ModelQuotasProps> = ({
                   {groupModels.map((q, idx) => {
                     const isPlaceholder = q.percentage === -1;
                     const pct = isPlaceholder ? 100 : Math.max(0, Math.min(100, q.percentage || 0));
-                    const effectiveWindowLabel = (isPro && isArgonModel(q))
-                      ? 'Weekly Quota'
-                      : (q.windowLabel || q.windowType);
+                    const effectiveWindowLabel = q.windowLabel || q.windowType;
 
                     return (
                       <Card

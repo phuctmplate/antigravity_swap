@@ -213,7 +213,7 @@ test('Comprehensive Quota Timing Scenarios', async (t) => {
     assert.strictEqual(crossRefPro.windowType, 'weekly');
   });
 
-  await t.test('Timing T8: Argon weekly quota accurately tracks Pro weekly model burn (e.g. 3%) on Pro accounts with Argon', () => {
+  await t.test('Timing T8: Argon model (gemini-4-argon) merges into Gemini Models weekly quota cleanly on Pro', () => {
     const weeklyReset = new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString();
     const raw = {
       paidTier: { id: 'g1-pro' },
@@ -231,20 +231,19 @@ test('Comprehensive Quota Timing Scenarios', async (t) => {
 
     const res = quotaService.processQuotaData(raw, mockAcc({ id: 'acc-pro-burned', email: 'pro.burned@example.com', tierBadge: 'PRO', status: 'healthy' }));
 
-    // Argon group must accurately reflect the burned Pro quota (3%)
-    assert.strictEqual(res.argonGroup?.weekly?.percentage, 3);
-    assert.strictEqual(res.argonGroup?.weekly?.remainingFraction, 0.026959257);
-    assert.strictEqual(res.argonGroup?.weekly?.resetTime, weeklyReset);
+    // Gemini weekly group must accurately reflect the burned Pro/Argon quota (3%) without any separate Argon group
+    assert.strictEqual(res.geminiGroup?.weekly?.percentage, 3);
+    assert.strictEqual(res.quotaGroups?.some((g) => g.id === 'argon'), false);
 
-    // gemini-4-argon model entry must exist and show 3%
+    // gemini-4-argon model entry merges cleanly into Gemini Models
     const argonModel = res.quotas.find((q) => q.id === 'gemini-4-argon');
     assert.ok(argonModel);
     assert.strictEqual(argonModel?.percentage, 3);
-    assert.strictEqual(argonModel?.groupName, 'Argon Models');
+    assert.strictEqual(argonModel?.groupName, 'Gemini Models');
     assert.strictEqual(argonModel?.windowType, 'weekly');
   });
 
-  await t.test('Timing T9: Pro account without Argon subscription has argonGroup undefined and no fake gemini-4-argon', () => {
+  await t.test('Timing T9: Pro account without Argon model never exposes an Argon group or fake gemini-4-argon', () => {
     const fiveHourReset = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
     const weeklyReset = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
     const raw = {
@@ -274,8 +273,6 @@ test('Comprehensive Quota Timing Scenarios', async (t) => {
 
     const res = quotaService.processQuotaData(raw, mockAcc({ id: 'acc-pro-no-argon', email: 'user@example.com', tierBadge: 'PRO', status: 'healthy' }));
 
-    // Must strictly be undefined: Pro accounts without Argon do NOT show an Argon group
-    assert.strictEqual(res.argonGroup, undefined);
     assert.strictEqual(res.quotaGroups?.some((g) => g.id === 'argon'), false);
 
     // No gemini-4-argon model entry synthesized

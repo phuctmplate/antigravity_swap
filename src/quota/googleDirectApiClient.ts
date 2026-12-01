@@ -1,6 +1,6 @@
 import * as https from 'https';
 import { API_ENDPOINTS, EXTENSION_DEFAULTS, OAUTH_CONFIG } from '../constants';
-import { is5HourBucket, isWeeklyBucket, isResetTimeWithin5Hours, isResetTimeBeyond5Hours } from './quotaClassifier';
+import { is5HourBucket, isWeeklyBucket, isResetTimeWithin5Hours, isResetTimeBeyond5Hours, isModelUnavailableInPlan } from './quotaClassifier';
 import { extractFraction } from './quotaFormatters';
 import { getIdeRuntimeMetadata } from './ideRuntimeMetadata';
 
@@ -61,40 +61,40 @@ export interface JitProbeResult {
 
 /**
  * Enriches quota groups with real-time model quota metrics and reset times.
- * Differentiates cleanly between Free Tier (weekly only), Paid Pro (5h rolling + weekly + Claude/GPT + separate Weekly-only Argon bucket),
- * and Paid Ultra (5h rolling + weekly + Claude/GPT, with Argon merged into the Gemini bucket).
+ * Differentiates cleanly between Free/Plus Tier (weekly only) and Paid Pro/Ultra (5h rolling + weekly + Claude/GPT).
+ * Any Argon models/groups are merged directly into the Gemini bucket.
  */
 export function enrichQuotaGroupsWithModels(
   groups: any[],
   modelsData: Record<string, any>,
-  isFreeAccount: boolean = false,
-  isUltraAccount: boolean = false
+  isFreeAccount: boolean = false
 ): any[] {
   const resultGroups = (groups || []).map((g: any) => ({
     ...g,
     buckets: (g.buckets || []).map((b: any) => ({ ...b }))
   }));
 
-  const isArgonModel = (id: string, m?: any) => {
-    const s = (id + ' ' + (m?.displayName || '') + ' ' + (m?.label || '')).toLowerCase();
-    return s.includes('argon');
+  const is3pModel = (id: string, m?: any) => {
+    const lower = (id + ' ' + (m?.displayName || '') + ' ' + (m?.label || '')).toLowerCase();
+    return lower.includes('claude') || lower.includes('gpt') || lower.includes('opus') || lower.includes('sonnet');
   };
 
-  const isArgonAvailable = (id: string, m?: any) => {
-    if (!isArgonModel(id, m)) return false;
-    if (m?.disabled === true || m?.enabled === false) return false;
-    const s = (id + ' ' + (m?.displayName || '') + ' ' + (m?.label || '') + ' ' + (m?.modelId || '') + ' ' + (m?.tagTitle || '') + ' ' + (m?.tagDescription || '')).toLowerCase();
-    if (s.includes('disabled') || s.includes('unavailable')) return false;
-    return true;
-  };
-
-  // If the account is Free Tier, it NEVER has 5-hour rolling windows, Claude/GPT models, or Argon models.
+  // If the account is Free/Plus Tier, it NEVER has 5-hour rolling windows or Claude/GPT models.
   if (isFreeAccount) {
     let minWeeklyFraction = 1.0;
     let geminiWeeklyResetTime: string | undefined;
 
     for (const [id, m] of Object.entries(modelsData)) {
-      if (isArgonModel(id, m)) continue;
+      const idLower = id.toLowerCase();
+      if (
+        isModelUnavailableInPlan(id, m) ||
+        is3pModel(id, m) ||
+        idLower.startsWith('tab_') ||
+        idLower.startsWith('chat_') ||
+        idLower.includes('autocomplete')
+      ) {
+        continue;
+      }
       const frac = m.quotaInfo?.remainingFraction;
       const rTime = m.quotaInfo?.resetTime;
       if (typeof frac === 'number' && frac < minWeeklyFraction) {
@@ -150,10 +150,17 @@ export function enrichQuotaGroupsWithModels(
   }
 
   // === PAID ACCOUNTS (PRO / ULTRA) ===
-  const is3pModel = (id: string) => {
-    const lower = id.toLowerCase();
-    return lower.includes('claude') || lower.includes('gpt') || lower.includes('opus') || lower.includes('sonnet');
-  };
+  // Strip Claude & GPT group when fetchAvailableModels reports 3P models and ALL of them are disabled/excluded from the plan
+  const allClaudeModelEntries = Object.entries(modelsData).filter(([id, m]) => is3pModel(id, m));
+  const enabledClaudeModelEntries = allClaudeModelEntries.filter(([id, m]) => !isModelUnavailableInPlan(id, m));
+  if (allClaudeModelEntries.length > 0 && enabledClaudeModelEntries.length === 0) {
+    for (let i = resultGroups.length - 1; i >= 0; i--) {
+      const title = (resultGroups[i]?.displayName || '').toLowerCase();
+      if (title.includes('claude') || title.includes('gpt') || title.includes('3p')) {
+        resultGroups.splice(i, 1);
+      }
+    }
+  }
 
   // Find authentic plan weekly reset time from Claude & GPT 3p-weekly if available
   const claudeGroup = resultGroups.find((g: any) =>
@@ -162,23 +169,23 @@ export function enrichQuotaGroupsWithModels(
   const planWeeklyResetTime = claudeGroup?.buckets?.find((b: any) => isWeeklyBucket(b.window, b.bucketId, b.displayName))?.resetTime;
 
   // Find proEntry for pro-tier model metrics (gemini-2.5-pro, etc.)
-  const proEntry = Object.entries(modelsData).find(([id]) =>
-    /\bpro\b|[-_.]pro\b|\bpro[-_.]/i.test(id)
+  const proEntry = Object.entries(modelsData).find(([id, m]) =>
+    !isModelUnavailableInPlan(id, m) && /\bpro\b|[-_.]pro\b|\bpro[-_.]/i.test(id)
   );
   const proFraction = proEntry && typeof proEntry[1]?.quotaInfo?.remainingFraction === 'number'
     ? proEntry[1].quotaInfo.remainingFraction
     : undefined;
   const proResetTime = proEntry?.[1]?.quotaInfo?.resetTime;
 
-  // 1. Enrich Gemini models (strictly exclude Claude/GPT 3P models; on Pro, also exclude Argon models since Argon has its own bucket)
+  // 1. Enrich Gemini models (includes any Argon models now merged into the Gemini bucket)
   const flashModelEntries = Object.entries(modelsData).filter(
     ([id, m]) =>
-      !is3pModel(id) &&
-      (isUltraAccount || !isArgonModel(id, m)) &&
+      !isModelUnavailableInPlan(id, m) &&
+      !is3pModel(id, m) &&
       (id.includes('flash') ||
        id.includes('gemini') ||
        id.includes('exp') ||
-       (isUltraAccount && isArgonModel(id, m)))
+       id.includes('argon'))
   );
 
   let geminiGroup = resultGroups.find(
@@ -326,9 +333,7 @@ export function enrichQuotaGroupsWithModels(
   }
 
   // 2. Enrich Claude and GPT 3P models
-  const claudeModelEntries = Object.entries(modelsData).filter(
-    ([id]) => is3pModel(id)
-  );
+  const claudeModelEntries = enabledClaudeModelEntries;
 
   if (claudeGroup && claudeModelEntries.length > 0) {
     let min3p5hFraction = 1.0;
@@ -390,107 +395,28 @@ export function enrichQuotaGroupsWithModels(
     }
   }
 
-  // 3. Handle Argon model bucket flow (Pro vs Ultra):
-  // - Pro plan: Argon is separated into its own dedicated bucket that ONLY has a Weekly window (only if Argon is actually available)
-  // - Ultra plan: Argon is merged into the Gemini bucket.
+  // 3. Merge any standalone Argon group into the Gemini bucket across all plans
   const argonGroupIdx = resultGroups.findIndex((g: any) => (g.displayName || '').toLowerCase().includes('argon'));
-  const argonModelEntries = Object.entries(modelsData).filter(([id, m]) => isArgonModel(id, m));
-  const availableArgonEntries = argonModelEntries.filter(([id, m]) => isArgonAvailable(id, m));
-
-  if (isUltraAccount) {
-    // On Ultra, merge any standalone Argon group into geminiGroup and remove the separate Argon group
-    if (argonGroupIdx >= 0) {
-      const standaloneArgon = resultGroups[argonGroupIdx];
-      if (geminiGroup && Array.isArray(standaloneArgon.buckets)) {
-        geminiGroup.buckets = geminiGroup.buckets || [];
-        for (const ab of standaloneArgon.buckets) {
-          const isWk = isWeeklyBucket(ab.window, ab.bucketId, ab.displayName) || !is5HourBucket(ab.window, ab.bucketId, ab.displayName);
-          const target = geminiGroup.buckets.find((b: any) =>
-            isWk ? isWeeklyBucket(b.window, b.bucketId, b.displayName) : is5HourBucket(b.window, b.bucketId, b.displayName)
-          );
-          if (target && typeof ab.remainingFraction === 'number') {
-            if (typeof target.remainingFraction !== 'number' || ab.remainingFraction < target.remainingFraction) {
-              target.remainingFraction = ab.remainingFraction;
-            }
-            if (!target.resetTime && ab.resetTime) {
-              target.resetTime = ab.resetTime;
-            }
+  if (argonGroupIdx >= 0) {
+    const standaloneArgon = resultGroups[argonGroupIdx];
+    if (geminiGroup && Array.isArray(standaloneArgon.buckets)) {
+      geminiGroup.buckets = geminiGroup.buckets || [];
+      for (const ab of standaloneArgon.buckets) {
+        const isWk = isWeeklyBucket(ab.window, ab.bucketId, ab.displayName) || !is5HourBucket(ab.window, ab.bucketId, ab.displayName);
+        const target = geminiGroup.buckets.find((b: any) =>
+          isWk ? isWeeklyBucket(b.window, b.bucketId, b.displayName) : is5HourBucket(b.window, b.bucketId, b.displayName)
+        );
+        if (target && typeof ab.remainingFraction === 'number') {
+          if (typeof target.remainingFraction !== 'number' || ab.remainingFraction < target.remainingFraction) {
+            target.remainingFraction = ab.remainingFraction;
+          }
+          if (!target.resetTime && ab.resetTime) {
+            target.resetTime = ab.resetTime;
           }
         }
-      }
-      resultGroups.splice(argonGroupIdx, 1);
-    }
-  } else {
-    // On Pro plan: Only process Argon if the subscription actually includes an ACTIVE, AVAILABLE Argon group or models
-    const isArgonGroupAvailable = argonGroupIdx >= 0 && (resultGroups[argonGroupIdx].buckets || []).some((b: any) => !b.disabled && typeof b.remainingFraction === 'number');
-    const hasActiveArgon = isArgonGroupAvailable || availableArgonEntries.length > 0;
-
-    if (hasActiveArgon) {
-      let minArgonWeeklyFraction = 1.0;
-      let hasArgonConsumption = false;
-      let argonWeeklyResetTime: string | undefined;
-
-      for (const [, m] of availableArgonEntries) {
-        const frac = m.quotaInfo?.remainingFraction;
-        const rTime = m.quotaInfo?.resetTime;
-        if (typeof frac === 'number') {
-          hasArgonConsumption = true;
-          if (frac < minArgonWeeklyFraction) {
-            minArgonWeeklyFraction = frac;
-          }
-        }
-        if (rTime && isResetTimeBeyond5Hours(rTime)) {
-          if (!argonWeeklyResetTime || new Date(rTime).getTime() > new Date(argonWeeklyResetTime).getTime()) {
-            argonWeeklyResetTime = rTime;
-          }
-        }
-      }
-
-      const effRemaining = hasArgonConsumption ? minArgonWeeklyFraction : (isArgonGroupAvailable ? 1.0 : undefined);
-      const finalArgonResetTime = (argonWeeklyResetTime && isResetTimeBeyond5Hours(argonWeeklyResetTime))
-        ? argonWeeklyResetTime
-        : (effRemaining !== undefined && effRemaining < 1.0 ? planWeeklyResetTime : undefined);
-
-      if (argonGroupIdx >= 0) {
-        const argonGroup = resultGroups[argonGroupIdx];
-        const existingBuckets: any[] = argonGroup.buckets || [];
-        const existingWeekly = existingBuckets.find((b: any) => isWeeklyBucket(b.window, b.bucketId, b.displayName)) || existingBuckets[0];
-        argonGroup.displayName = argonGroup.displayName || 'Argon Models';
-        const authoritativeFraction = typeof existingWeekly?.remainingFraction === 'number'
-          ? existingWeekly.remainingFraction
-          : effRemaining;
-        argonGroup.buckets = [
-          {
-            bucketId: existingWeekly?.bucketId || 'argon-weekly',
-            displayName: existingWeekly?.displayName || 'Weekly Limit Remaining',
-            window: 'weekly',
-            remainingFraction: authoritativeFraction,
-            resetTime: existingWeekly?.resetTime || finalArgonResetTime,
-            description: existingWeekly?.description || 'Weekly plan limit for Argon models'
-          }
-        ];
-      } else if (effRemaining !== undefined) {
-        resultGroups.push({
-          displayName: 'Argon Models',
-          description: 'Models within this group: Gemini 4 Argon (Weekly Quota)',
-          buckets: [
-            {
-              bucketId: 'argon-weekly',
-              displayName: 'Weekly Limit Remaining',
-              window: 'weekly',
-              remainingFraction: effRemaining,
-              resetTime: finalArgonResetTime,
-              description: 'Weekly plan limit for Argon models'
-            }
-          ]
-        });
-      }
-    } else {
-      // Pro subscription does NOT include Argon or Argon is disabled/unavailable
-      if (argonGroupIdx >= 0) {
-        resultGroups.splice(argonGroupIdx, 1);
       }
     }
+    resultGroups.splice(argonGroupIdx, 1);
   }
 
   return resultGroups;
@@ -719,8 +645,7 @@ export class GoogleDirectApiClient {
       }
     }
 
-    const isPooled = !projectId || projectId === 'aicode-consumers';
-    const body = isPooled ? {} : { project: projectId };
+    const body = projectId ? { project: projectId } : {};
 
     const modelsData: Record<string, any> = {};
 
@@ -785,7 +710,11 @@ export class GoogleDirectApiClient {
       if (!fam || !fam.models) return;
       for (const [id, m] of Object.entries<any>(fam.models)) {
         if (modelsData[id]) {
-          modelsData[id].displayName = m.displayName || m.label || id;
+          modelsData[id] = {
+            ...m,
+            ...modelsData[id],
+            displayName: m.displayName || m.label || modelsData[id].displayName || id
+          };
         } else {
           modelsData[id] = m;
         }
@@ -838,8 +767,7 @@ export class GoogleDirectApiClient {
     );
 
     const isEffectiveFree = isExplicitFree || (!isExplicitPaid && !rawHasAuthentic5h);
-    const isUltraAccount = !isEffectiveFree && (tierRawStr.includes('ultra') || tierRawStr.includes('enterprise'));
-    const enrichedGroups = enrichQuotaGroupsWithModels(groups, modelsData, isEffectiveFree, isUltraAccount);
+    const enrichedGroups = enrichQuotaGroupsWithModels(groups, modelsData, isEffectiveFree);
 
     return {
       ...tierData,

@@ -156,7 +156,6 @@ export interface IdeActiveQuotaResult {
   fetchedAt?: number;
   geminiGroup?: QuotaGroup;
   claudeGptGroup?: QuotaGroup;
-  argonGroup?: QuotaGroup;
   geminiInstantPercentage: number;
   claudeInstantPercentage: number;
   accountInstantPercentage: number;
@@ -513,13 +512,12 @@ export async function fetchActiveAccountQuotaFromIde(
 
     let geminiGroup: QuotaGroup | undefined;
     let claudeGptGroup: QuotaGroup | undefined;
-    let argonGroup: QuotaGroup | undefined;
 
     for (const g of rawGroups) {
       const title = (g.displayName || '').toLowerCase();
       const isArgon = title.includes('argon');
-      const isGemini = title.includes('gemini') && !isArgon;
-      const isClaude = title.includes('claude') || title.includes('gpt');
+      const isGemini = title.includes('gemini') || isArgon;
+      const isClaude = !isArgon && (title.includes('claude') || title.includes('gpt'));
 
       const weeklyBucketRaw = g.buckets?.find((b: any) => isWeeklyBucket(b.window, b.bucketId, b.displayName));
       const fiveHourBucketRaw = g.buckets?.find((b: any) => is5HourBucket(b.window, b.bucketId, b.displayName));
@@ -552,9 +550,20 @@ export async function fetchActiveAccountQuotaFromIde(
           }
         : undefined;
 
+      if (isGemini && geminiGroup) {
+        if (weekly && (!geminiGroup.weekly || weekly.remainingFraction < geminiGroup.weekly.remainingFraction)) {
+          geminiGroup.weekly = weekly;
+        }
+        if (fiveHour && (!geminiGroup.fiveHour || fiveHour.remainingFraction < geminiGroup.fiveHour.remainingFraction)) {
+          geminiGroup.fiveHour = fiveHour;
+        }
+        geminiGroup.buckets = [geminiGroup.weekly, geminiGroup.fiveHour].filter((b): b is QuotaBucket => Boolean(b));
+        continue;
+      }
+
       const groupObj: QuotaGroup = {
-        id: isGemini ? 'gemini' : isClaude ? 'claude_gpt' : isArgon ? 'argon' : g.displayName,
-        name: g.displayName,
+        id: isGemini ? 'gemini' : isClaude ? 'claude_gpt' : g.displayName,
+        name: isGemini ? 'Gemini Models' : g.displayName,
         description: g.description,
         weekly,
         fiveHour,
@@ -563,11 +572,10 @@ export async function fetchActiveAccountQuotaFromIde(
 
       if (isGemini) geminiGroup = groupObj;
       else if (isClaude) claudeGptGroup = groupObj;
-      else if (isArgon) argonGroup = groupObj;
     }
 
     // Calculate instant quotas modulated by weekly capacity
-    let geminiInstant = 0;
+    let geminiInstant: number | undefined;
     if (geminiGroup?.fiveHour && geminiGroup?.weekly) {
       geminiInstant = calculateModulatedInstantQuota(
         geminiGroup.fiveHour.percentage,
@@ -580,7 +588,7 @@ export async function fetchActiveAccountQuotaFromIde(
       geminiInstant = geminiGroup.weekly.percentage;
     }
 
-    let claudeInstant = 0;
+    let claudeInstant: number | undefined;
     if (claudeGptGroup?.fiveHour && claudeGptGroup?.weekly) {
       claudeInstant = calculateModulatedInstantQuota(
         claudeGptGroup.fiveHour.percentage,
@@ -593,9 +601,10 @@ export async function fetchActiveAccountQuotaFromIde(
       claudeInstant = claudeGptGroup.weekly.percentage;
     }
 
-    const accountInstant = Math.round(
-      geminiInstant * MODEL_WEIGHTS.GEMINI + claudeInstant * MODEL_WEIGHTS.CLAUDE
-    );
+    const accountInstant =
+      geminiInstant !== undefined && claudeInstant !== undefined
+        ? Math.round(geminiInstant * MODEL_WEIGHTS.GEMINI + claudeInstant * MODEL_WEIGHTS.CLAUDE)
+        : (geminiInstant ?? claudeInstant ?? 0);
 
     const weeklyAvg =
       geminiGroup?.weekly && claudeGptGroup?.weekly
@@ -619,9 +628,8 @@ export async function fetchActiveAccountQuotaFromIde(
       fetchedAt,
       geminiGroup,
       claudeGptGroup,
-      argonGroup,
-      geminiInstantPercentage: geminiInstant,
-      claudeInstantPercentage: claudeInstant,
+      geminiInstantPercentage: geminiInstant ?? 0,
+      claudeInstantPercentage: claudeInstant ?? 0,
       accountInstantPercentage: accountInstant,
       overallQuotaPercentage: weeklyAvg,
       rawGroups

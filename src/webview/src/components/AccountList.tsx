@@ -135,12 +135,14 @@ export const AccountList: React.FC<AccountListProps> = ({
     if (badge === "ULTRA" || type.includes("ultra")) return "ultra";
     if (badge === "AI PREMIUM" || type.includes("premium")) return "premium";
     if (badge === "PRO" || type.includes("pro")) return "pro";
+    if (badge === "PLUS" || type.includes("plus")) return "plus";
     return "free";
   };
 
   const counts = {
     all: accounts.length,
     free: accounts.filter((a) => getAccountCategory(a) === "free").length,
+    plus: accounts.filter((a) => getAccountCategory(a) === "plus").length,
     pro: accounts.filter((a) => getAccountCategory(a) === "pro").length,
     ultra: accounts.filter((a) => getAccountCategory(a) === "ultra").length,
     premium: accounts.filter((a) => getAccountCategory(a) === "premium").length,
@@ -161,6 +163,12 @@ export const AccountList: React.FC<AccountListProps> = ({
       count: counts.free,
       activeClass:
         "bg-slate-700 text-slate-100 border-slate-500 dark:bg-slate-700 dark:text-slate-100",
+    },
+    {
+      id: "plus",
+      label: "Plus",
+      count: counts.plus,
+      activeClass: "bg-sky-600/90 text-white border-sky-400",
     },
     {
       id: "pro",
@@ -202,7 +210,8 @@ export const AccountList: React.FC<AccountListProps> = ({
     if (badge === "ULTRA" || type.includes("ultra")) return 2;
     if (badge === "AI PREMIUM" || type.includes("premium")) return 3;
     if (badge === "PRO" || type.includes("pro")) return 4;
-    return 5; // Free
+    if (badge === "PLUS" || type.includes("plus")) return 5;
+    return 6; // Free
   };
 
   const isAccActive = (acc: Account): boolean => {

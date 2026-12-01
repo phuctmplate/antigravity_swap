@@ -94,18 +94,6 @@ export function formatModelDisplayName(id: string, apiDisplayName?: string): str
   const lower = id.toLowerCase();
   const apiLower = (apiDisplayName || '').toLowerCase();
 
-  // 0. Gemini Argon (Pro & Ultra plans)
-  if (lower.includes('argon') || apiLower.includes('argon')) {
-    const argonVer = id.match(/gemini-(\d+(?:\.\d+)?)-argon/i);
-    if (argonVer) {
-      return `Gemini ${argonVer[1]} Argon`;
-    }
-    if (apiDisplayName && apiLower.includes('argon') && !apiLower.includes('thinking')) {
-      return apiDisplayName;
-    }
-    return 'Gemini 4 Argon';
-  }
-
   // 1. Claude Sonnet
   if (lower.includes('claude-sonnet-4-6') || lower.includes('sonnet-4-6') || lower.includes('claude-3-7-sonnet') || lower.includes('claude-3.7-sonnet')) {
     return 'Claude Sonnet 4.6';
@@ -113,13 +101,23 @@ export function formatModelDisplayName(id: string, apiDisplayName?: string): str
   if (lower.includes('claude-3-5-sonnet') || lower.includes('claude-3.5-sonnet')) {
     return 'Claude Sonnet 3.5';
   }
-  if (lower.includes('claude-sonnet')) return 'Claude Sonnet 4.6';
+  if (lower.includes('claude') && lower.includes('sonnet')) {
+    if (apiDisplayName && !apiLower.includes('thinking')) return apiDisplayName;
+    const ver = lower.match(/sonnet[-_](\d+)[-.](\d+)/) || lower.match(/(\d+)[-.](\d+)[-_]sonnet/);
+    if (ver) return `Claude Sonnet ${ver[1]}.${ver[2]}`;
+    return 'Claude Sonnet 4.6';
+  }
 
   // 2. Claude Opus
   if (lower.includes('claude-opus-4-6') || lower.includes('opus-4-6') || lower.includes('claude-3-opus') || lower.includes('claude-3.7-opus')) {
     return 'Claude Opus 4.6';
   }
-  if (lower.includes('claude-opus')) return 'Claude Opus 4.6';
+  if (lower.includes('claude') && lower.includes('opus')) {
+    if (apiDisplayName && !apiLower.includes('thinking')) return apiDisplayName;
+    const ver = lower.match(/opus[-_](\d+)[-.](\d+)/) || lower.match(/(\d+)[-.](\d+)[-_]opus/);
+    if (ver) return `Claude Opus ${ver[1]}.${ver[2]}`;
+    return 'Claude Opus 4.6';
+  }
 
   // 3. GPT-OSS
   if (lower.includes('gpt-oss') || lower.includes('gpt_oss')) {
@@ -155,7 +153,7 @@ export function normalizeModelKey(id: string): string {
 
 /**
  * Enforces a fixed, deterministic order matching Antigravity IDE standard model picker:
- * 1. Gemini / Argon models (highest version first)
+ * 1. Gemini models (highest version first)
  * 2. Claude models (highest version first)
  * 3. GPT models
  */
@@ -167,15 +165,14 @@ export function sortModelQuotas(quotas: ModelQuota[]): ModelQuota[] {
 
   const getRank = (q: ModelQuota): number => {
     const s = (q.id + ' ' + (q.displayName || '')).toLowerCase();
-    const isArgon = s.includes('argon');
-    const isGemini = isArgon || s.includes('gemini') || s.includes('flash');
+    const isGemini = s.includes('gemini') || s.includes('flash');
     const isClaude = s.includes('claude') || s.includes('opus') || s.includes('sonnet') || s.includes('haiku');
     const isGpt = s.includes('gpt');
 
-    const ver = extractVersion(s) || (isArgon ? 4 : 0);
+    const ver = extractVersion(s);
 
     if (isGemini) {
-      const typeBonus = isArgon ? 0.08 : s.includes('pro') ? 0.05 : 0;
+      const typeBonus = s.includes('pro') ? 0.05 : 0;
       return 1000 - (ver * 100 + typeBonus);
     }
 

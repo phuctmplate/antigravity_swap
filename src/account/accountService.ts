@@ -157,7 +157,6 @@ export class AccountService {
                   quotaGroups: parsedProbed.quotaGroups,
                   geminiGroup: parsedProbed.geminiGroup,
                   claudeGptGroup: parsedProbed.claudeGptGroup,
-                  argonGroup: parsedProbed.argonGroup,
                   averageQuotaPercentage: parsedProbed.averagePercentage,
                   fiveHourQuotaPercentage: parsedProbed.fiveHourPercentage ?? new5h ?? old.fiveHourQuotaPercentage,
                   weeklyQuotaPercentage: parsedProbed.weeklyPercentage ?? newWk ?? old.weeklyQuotaPercentage,

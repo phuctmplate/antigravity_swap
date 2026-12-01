@@ -172,6 +172,28 @@ export function classifyQuotaWindow(
   return { windowType: '5h', windowLabel: '5-Hour Rolling Window' };
 }
 
+/**
+ * Identifies whether a model returned by fetchAvailableModels / GetUserStatus
+ * is disabled or not included in the account's current subscription plan.
+ */
+export function isModelUnavailableInPlan(id: string, modelData?: any): boolean {
+  const idLower = (id || '').toLowerCase();
+  if (modelData?.disabled === true || modelData?.enabled === false) {
+    return true;
+  }
+  if (idLower.endsWith('-disabled') || idLower.endsWith('_disabled')) {
+    return true;
+  }
+  const tagDesc = (modelData?.tagDescription || '').toLowerCase();
+  if (
+    tagDesc.includes('not included with your current plan') ||
+    tagDesc.includes('not included in your current plan')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function mapBadgeToResult(tier: AccountTierType): { accountType: string; tierBadge: AccountTierType } {
   switch (tier) {
     case 'ENTERPRISE':
@@ -182,6 +204,8 @@ export function mapBadgeToResult(tier: AccountTierType): { accountType: string; 
       return { accountType: 'Google AI Premium', tierBadge: 'AI PREMIUM' };
     case 'PRO':
       return { accountType: 'Google AI Pro', tierBadge: 'PRO' };
+    case 'PLUS':
+      return { accountType: 'Google AI Plus', tierBadge: 'PLUS' };
     case 'STANDARD FREE':
     default:
       return { accountType: 'Standard Free', tierBadge: 'STANDARD FREE' };
@@ -211,6 +235,9 @@ export function determineAccountTier(
     if (s.includes('ai_premium') || s.includes('ai premium') || s.includes('gemini advanced') || s.includes('google_one_premium') || s.includes('g1-premium')) return 'AI PREMIUM';
     if (s.includes('user_tier_pro') || s.includes('tier_pro') || s.includes('google_one_pro') || s.includes('pro_tier') || s.includes('g1-pro') || s.includes('google ai pro') || /\bpro\b/.test(s)) {
       return 'PRO';
+    }
+    if (s.includes('user_tier_plus') || s.includes('tier_plus') || s.includes('google_one_plus') || s.includes('plus_tier') || s.includes('g1-plus') || s.includes('google ai plus') || /\bplus\b/.test(s)) {
+      return 'PLUS';
     }
     return null;
   };

@@ -93,8 +93,7 @@ export class StatusBarService implements vscode.Disposable {
       bucketSig(prev.geminiGroup?.fiveHour) !== bucketSig(next.geminiGroup?.fiveHour) ||
       bucketSig(prev.geminiGroup?.weekly) !== bucketSig(next.geminiGroup?.weekly) ||
       bucketSig(prev.claudeGptGroup?.fiveHour) !== bucketSig(next.claudeGptGroup?.fiveHour) ||
-      bucketSig(prev.claudeGptGroup?.weekly) !== bucketSig(next.claudeGptGroup?.weekly) ||
-      bucketSig(prev.argonGroup?.weekly) !== bucketSig(next.argonGroup?.weekly)
+      bucketSig(prev.claudeGptGroup?.weekly) !== bucketSig(next.claudeGptGroup?.weekly)
     );
   }
 
@@ -315,7 +314,30 @@ export class StatusBarService implements vscode.Disposable {
       this.statusBarItem.backgroundColor = undefined;
     }
 
-    this.statusBarItem.text = `${icon} ${displayName} (Gemini Instant: ${geminiPct}%, C&G Instant: ${claudePct}%) | Pool Instant: ${instantPct}%`;
+    const hasActiveClaudeGroup = hasIdeQuota
+      ? Boolean(this.cachedIdeQuota!.claudeGptGroup)
+      : Boolean(
+          active.claudeGptGroup ||
+          active.quotaGroups?.some(
+            (g) =>
+              g.id === "claude_gpt" ||
+              g.name.toLowerCase().includes("claude") ||
+              g.name.toLowerCase().includes("gpt"),
+          ) ||
+          (active.quotas ?? []).some(
+            (q) =>
+              !q.disabled &&
+              q.percentage >= 0 &&
+              (q.displayName.toLowerCase().includes("claude") ||
+                q.displayName.toLowerCase().includes("gpt")),
+          ),
+        );
+
+    const familyParts = [`Gemini Instant: ${geminiPct}%`];
+    if (hasActiveClaudeGroup) {
+      familyParts.push(`C&G Instant: ${claudePct}%`);
+    }
+    this.statusBarItem.text = `${icon} ${displayName} (${familyParts.join(", ")}) | Pool Instant: ${instantPct}%`;
 
     // Build a clean, readable MarkdownString tooltip
     const md = new vscode.MarkdownString("", true);
@@ -369,41 +391,22 @@ export class StatusBarService implements vscode.Disposable {
       active.quotaGroups?.find(
         (g) =>
           g.id === "gemini" ||
-          (g.name.toLowerCase().includes("gemini") &&
-            !g.name.toLowerCase().includes("argon")),
+          g.name.toLowerCase().includes("gemini"),
       );
     const geminiWeekly =
       geminiGroup?.weekly ||
       weeklyQuotas.find(
         (q) =>
-          (!isPro || !q.displayName.toLowerCase().includes("argon")) &&
-          (q.displayName.toLowerCase().includes("gemini") ||
-            q.displayName.toLowerCase().includes("pro")),
+          q.displayName.toLowerCase().includes("gemini") ||
+          q.displayName.toLowerCase().includes("pro"),
       );
     const gemini5h =
       geminiGroup?.fiveHour ||
       fiveHourQuotas.find(
         (q) =>
-          (!isPro || !q.displayName.toLowerCase().includes("argon")) &&
-          (q.displayName.toLowerCase().includes("gemini") ||
-            q.displayName.toLowerCase().includes("flash")),
+          q.displayName.toLowerCase().includes("gemini") ||
+          q.displayName.toLowerCase().includes("flash"),
       );
-
-    const argonGroup = isPro
-      ? ((hasIdeQuota ? this.cachedIdeQuota!.argonGroup : undefined) ||
-        active.argonGroup ||
-        active.quotaGroups?.find(
-          (g) => g.id === "argon" || g.name.toLowerCase().includes("argon"),
-        ))
-      : undefined;
-    const argonWeekly = isPro
-      ? argonGroup?.weekly ||
-        weeklyQuotas.find((q) =>
-          (q.id + " " + q.displayName + " " + (q.groupName || ""))
-            .toLowerCase()
-            .includes("argon"),
-        )
-      : undefined;
 
     const claudeGroup =
       (hasIdeQuota ? this.cachedIdeQuota!.claudeGptGroup : undefined) ||
@@ -443,9 +446,13 @@ export class StatusBarService implements vscode.Disposable {
       const reset = b.resetCountdown ? ` *(resets ${b.resetCountdown})*` : "";
       return `**${pct}**${reset}`;
     };
-    if (geminiWeekly || gemini5h || claudeWeekly || claude5h || argonWeekly) {
+    if (geminiWeekly || gemini5h || claudeWeekly || claude5h) {
+      const instantBreakdown =
+        claudeWeekly || claude5h
+          ? `Gemini Instant Quota: **${geminiPct}%** · Claude & GPT Instant Quota: **${claudePct}%**`
+          : `Gemini Instant Quota: **${geminiPct}%**`;
       md.appendMarkdown(
-        `**$(zap) Account Instant Quota:** **${accountInstantPct}%** (Gemini Instant Quota: **${geminiPct}%** · Claude & GPT Instant Quota: **${claudePct}%**)\n\n`,
+        `**$(zap) Account Instant Quota:** **${accountInstantPct}%** (${instantBreakdown})\n\n`,
       );
       md.appendMarkdown(
         `**$(dashboard) Account Total Quota:** **${activePct}%**\n\n`,
@@ -486,13 +493,6 @@ export class StatusBarService implements vscode.Disposable {
         md.appendMarkdown(`* ${gIcon} **Gemini:** ${parts.join(" · ")}\n\n`);
       }
 
-      if (isPro && argonWeekly && !argonWeekly.disabled && typeof argonWeekly.percentage === "number") {
-        const aIcon = (argonWeekly.percentage ?? 100) < 20 ? "$(warning)" : "$(check)";
-        md.appendMarkdown(
-          `* ${aIcon} **Argon (Weekly Only):** Weekly: ${formatBucket(argonWeekly)}\n\n`,
-        );
-      }
-
       if (claude5h || claudeWeekly) {
         const parts: string[] = [];
         if (!isFree && claude5h) {
@@ -511,8 +511,12 @@ export class StatusBarService implements vscode.Disposable {
         );
       }
     } else if (quotas.length > 0) {
+      const instantBreakdown =
+        claudeWeekly || claude5h
+          ? `Gemini Instant Quota: **${geminiPct}%** · Claude & GPT Instant Quota: **${claudePct}%**`
+          : `Gemini Instant Quota: **${geminiPct}%**`;
       md.appendMarkdown(
-        `**$(zap) Account Instant Quota:** **${accountInstantPct}%** (Gemini Instant Quota: **${geminiPct}%** · Claude & GPT Instant Quota: **${claudePct}%**)\n\n`,
+        `**$(zap) Account Instant Quota:** **${accountInstantPct}%** (${instantBreakdown})\n\n`,
       );
       md.appendMarkdown(
         `**$(dashboard) Account Total Quota:** **${activePct}%**\n\n`,

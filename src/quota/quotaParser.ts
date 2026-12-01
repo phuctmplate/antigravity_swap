@@ -13,7 +13,8 @@ import {
   classifyQuotaWindow,
   determineAccountTier,
   isResetTimeWithin5Hours,
-  isResetTimeBeyond5Hours
+  isResetTimeBeyond5Hours,
+  isModelUnavailableInPlan
 } from './quotaClassifier';
 import {
   extractFraction,
@@ -31,7 +32,6 @@ export interface QuotaFetchResult {
   quotaGroups?: QuotaGroup[];
   geminiGroup?: QuotaGroup;
   claudeGptGroup?: QuotaGroup;
-  argonGroup?: QuotaGroup;
   averagePercentage: number;
   fiveHourPercentage?: number;
   weeklyPercentage?: number;
@@ -67,7 +67,6 @@ export class QuotaParser {
         quotaGroups: account.quotaGroups,
         geminiGroup: account.geminiGroup,
         claudeGptGroup: account.claudeGptGroup,
-        argonGroup: account.argonGroup,
         averagePercentage: account.averageQuotaPercentage ?? 0,
         fiveHourPercentage: account.fiveHourQuotaPercentage,
         weeklyPercentage: account.weeklyQuotaPercentage,
@@ -87,49 +86,49 @@ export class QuotaParser {
 
     const { accountType, tierBadge } = determineAccountTier(quotaData, account);
     const isFree = tierBadge === 'STANDARD FREE';
-    const isPro = tierBadge === 'PRO' || tierBadge === 'AI PREMIUM';
-    const isUltra = tierBadge === 'ULTRA' || tierBadge === 'ENTERPRISE';
     console.log(`[QuotaService] Tier detected: ${tierBadge} (${accountType}) for ${account.email}`);
 
     const groups = quotaData?.response?.groups || quotaData?.groups || [];
+    const rawModels = quotaData?.models || {};
+    const raw3pModels = Object.entries<any>(rawModels).filter(([id, m]) => {
+      const s = (id + ' ' + (m?.displayName || '') + ' ' + (m?.label || '')).toLowerCase();
+      return s.includes('claude') || s.includes('gpt') || s.includes('opus') || s.includes('sonnet');
+    });
+    const claudeUnavailableInPlan =
+      raw3pModels.length > 0 && raw3pModels.every(([id, m]) => isModelUnavailableInPlan(id, m));
+
     const quotaGroups: QuotaGroup[] = [];
     let parsedQuotas: ModelQuota[] = [];
 
     let geminiGroup: QuotaGroup | undefined;
     let claudeGptGroup: QuotaGroup | undefined;
-    let argonGroup: QuotaGroup | undefined;
 
     for (const g of groups) {
       const gDisplayName = g.displayName || '';
       const gNameLower = gDisplayName.toLowerCase();
       const isArgon = gNameLower.includes('argon');
-      const isGemini = gNameLower.includes('gemini') && !isArgon;
-      const isClaudeGpt = gNameLower.includes('claude') || gNameLower.includes('gpt') || gNameLower.includes('3p');
+      const isGemini = gNameLower.includes('gemini') || isArgon;
+      const isClaudeGpt = !isArgon && (gNameLower.includes('claude') || gNameLower.includes('gpt') || gNameLower.includes('3p'));
 
-      // Argon model is only available on Pro and Ultra plans (never on Free tier)
-      if (isArgon && isFree) {
+      // Skip Claude & GPT group when fetchAvailableModels marks all 3P models disabled / not included in plan
+      if (isClaudeGpt && claudeUnavailableInPlan) {
         continue;
       }
 
-      // On Ultra plan, Argon is merged into the Gemini bucket rather than a separate group
-      const effectiveIsGemini = isGemini || (isArgon && isUltra);
-      const effectiveIsArgon = isArgon && isPro;
-      const groupId = effectiveIsGemini
+      const groupId = isGemini
         ? 'gemini'
         : isClaudeGpt
           ? 'claude_gpt'
-          : effectiveIsArgon
-            ? 'argon'
-            : gDisplayName.toLowerCase().replace(/\s+/g, '_');
+          : gDisplayName.toLowerCase().replace(/\s+/g, '_');
 
       let group5h: QuotaBucket | undefined;
       let groupWeekly: QuotaBucket | undefined;
       const buckets: QuotaBucket[] = [];
 
       for (const b of (g.buckets || [])) {
-        // On Pro plan, Argon bucket ONLY has a Weekly window. Free tier accounts NEVER have a 5h window.
-        const is5h = (effectiveIsArgon || isFree) ? false : is5HourBucket(b.window, b.bucketId, b.displayName);
-        const isWeekly = (effectiveIsArgon || isFree) ? true : isWeeklyBucket(b.window, b.bucketId, b.displayName);
+        // Free tier accounts NEVER have a 5h window.
+        const is5h = isFree ? false : is5HourBucket(b.window, b.bucketId, b.displayName);
+        const isWeekly = isFree ? true : isWeeklyBucket(b.window, b.bucketId, b.displayName);
 
         const windowType: '5h' | 'weekly' = is5h ? '5h' : 'weekly';
         let remainingFraction = extractFraction(b);
@@ -174,7 +173,7 @@ export class QuotaParser {
       // Safe fallback if bucket naming didn't explicitly match keywords
       if (buckets.length > 0) {
         if (!group5h && !groupWeekly) {
-          if (isFree || effectiveIsArgon) {
+          if (isFree) {
             groupWeekly = buckets[0];
           } else {
             group5h = buckets[0];
@@ -182,13 +181,13 @@ export class QuotaParser {
         }
       }
 
-      // Free tier accounts and Pro-tier Argon buckets never have a 5-hour rolling limit window
-      if (isFree || effectiveIsArgon) {
+      // Free tier accounts never have a 5-hour rolling limit window
+      if (isFree) {
         group5h = undefined;
       }
 
-      // If Ultra had a separate Argon group in raw response and geminiGroup already exists, merge into geminiGroup
-      if (isArgon && isUltra && geminiGroup) {
+      // If a raw response contained an Argon group and geminiGroup already exists, merge into geminiGroup
+      if (isArgon && geminiGroup) {
         if (groupWeekly && (!geminiGroup.weekly || groupWeekly.remainingFraction < geminiGroup.weekly.remainingFraction)) {
           geminiGroup.weekly = groupWeekly;
         }
@@ -200,27 +199,23 @@ export class QuotaParser {
 
       const qg: QuotaGroup = {
         id: groupId,
-        name: effectiveIsArgon
-          ? 'Argon Models'
-          : effectiveIsGemini
-            ? 'Gemini Models'
-            : (gDisplayName || 'Claude and GPT models'),
+        name: isGemini
+          ? 'Gemini Models'
+          : (gDisplayName || 'Claude and GPT models'),
         description: g.description,
-        fiveHour: (isFree || effectiveIsArgon) ? undefined : group5h,
+        fiveHour: isFree ? undefined : group5h,
         weekly: groupWeekly,
-        buckets: effectiveIsArgon ? (groupWeekly ? [groupWeekly] : []) : buckets
+        buckets
       };
 
       quotaGroups.push(qg);
-      if (effectiveIsGemini) geminiGroup = qg;
+      if (isGemini) geminiGroup = qg;
       if (isClaudeGpt) claudeGptGroup = qg;
-      if (effectiveIsArgon) argonGroup = qg;
     }
 
     // Merge/preserve previous data from account if new response is missing any group or bucket
-    const prevGemini = account.geminiGroup || account.quotaGroups?.find((g) => g.id === 'gemini' || (g.name.toLowerCase().includes('gemini') && !g.name.toLowerCase().includes('argon')));
+    const prevGemini = account.geminiGroup || account.quotaGroups?.find((g) => g.id === 'gemini' || g.name.toLowerCase().includes('gemini'));
     const prevClaude = account.claudeGptGroup || account.quotaGroups?.find((g) => g.id === 'claude_gpt' || g.name.toLowerCase().includes('claude') || g.name.toLowerCase().includes('gpt'));
-    const prevArgon = account.argonGroup || account.quotaGroups?.find((g) => g.id === 'argon' || g.name.toLowerCase().includes('argon'));
 
     const resolvePrevBucket = (b?: QuotaBucket): QuotaBucket | undefined => {
       if (!b) return undefined;
@@ -253,55 +248,20 @@ export class QuotaParser {
       }
     }
 
-    if (!claudeGptGroup && prevClaude) {
+    if (!claudeGptGroup && prevClaude && !isFree && !claudeUnavailableInPlan && groups.length === 0) {
       claudeGptGroup = {
         ...prevClaude,
         fiveHour: isFree ? undefined : resolvePrevBucket(prevClaude.fiveHour),
         weekly: resolvePrevBucket(prevClaude.weekly)
       };
       quotaGroups.push(claudeGptGroup);
-    } else if (claudeGptGroup && prevClaude) {
+    } else if (claudeGptGroup && prevClaude && !claudeUnavailableInPlan) {
       if (!claudeGptGroup.fiveHour && !isFree && prevClaude.fiveHour) {
         claudeGptGroup.fiveHour = resolvePrevBucket(prevClaude.fiveHour);
       }
       if (!claudeGptGroup.weekly && prevClaude.weekly) {
         claudeGptGroup.weekly = resolvePrevBucket(prevClaude.weekly);
       }
-    }
-
-    const hasAvailableArgonInNewData = groups.some((g: any) => {
-      const isArgon = (g.displayName || '').toLowerCase().includes('argon');
-      return isArgon && (g.buckets || []).some((b: any) => !b.disabled && typeof b.remainingFraction === 'number');
-    }) || Object.entries<any>(quotaData?.models || {}).some(([id, m]) => {
-      const s = (id + ' ' + (m?.displayName || '') + ' ' + (m?.label || '') + ' ' + (m?.modelId || '') + ' ' + (m?.tagTitle || '') + ' ' + (m?.tagDescription || '')).toLowerCase();
-      if (!s.includes('argon')) return false;
-      if (m?.disabled === true || m?.enabled === false || s.includes('disabled') || s.includes('unavailable')) return false;
-      return true;
-    });
-
-    if (isPro && hasAvailableArgonInNewData) {
-      if (!argonGroup && prevArgon) {
-        const resolvedWk = resolvePrevBucket(prevArgon.weekly);
-        argonGroup = {
-          ...prevArgon,
-          id: 'argon',
-          name: 'Argon Models',
-          fiveHour: undefined,
-          weekly: resolvedWk,
-          buckets: resolvedWk ? [resolvedWk] : []
-        };
-        quotaGroups.push(argonGroup);
-      } else if (argonGroup && prevArgon) {
-        argonGroup.fiveHour = undefined;
-        if (!argonGroup.weekly && prevArgon.weekly) {
-          argonGroup.weekly = resolvePrevBucket(prevArgon.weekly);
-        }
-        argonGroup.buckets = argonGroup.weekly ? [argonGroup.weekly] : [];
-      }
-    } else {
-      argonGroup = undefined;
-      const aIdx = quotaGroups.findIndex((g) => g.id === 'argon' || (g.name || '').toLowerCase().includes('argon'));
-      if (aIdx >= 0) quotaGroups.splice(aIdx, 1);
     }
 
     // Critical: If account downgraded from Pro/Ultra to Free tier, strictly purge 5h buckets
@@ -314,12 +274,10 @@ export class QuotaParser {
     }
 
     // Dynamically populate model quotas from live API response (fetchAvailableModels)
-    const rawModels = quotaData?.models || {};
     const seenIds = new Set<string>();
 
     const shouldIgnoreModel = (id: string, name: string): boolean => {
       const s = (id + ' ' + name).toLowerCase();
-      if (s.includes('argon')) return false;
       return (
         s.startsWith('tab_') ||
         s.startsWith('tab-') ||
@@ -336,45 +294,33 @@ export class QuotaParser {
 
     if (Object.keys(rawModels).length > 0) {
       for (const [modelId, modelData] of Object.entries<any>(rawModels)) {
-        const displayName = formatModelDisplayName(modelId, modelData.displayName);
+        const displayName = formatModelDisplayName(modelId, modelData.displayName || modelData.label);
         if (shouldIgnoreModel(modelId, displayName)) continue;
 
-        const idLower = (modelId + ' ' + displayName).toLowerCase();
-        const isArgonModel = idLower.includes('argon');
+        // Exclude models marked disabled / not included in the account's current subscription plan
+        if (isModelUnavailableInPlan(modelId, modelData)) continue;
 
-        // Argon model is only available on Pro (when not disabled/unavailable) and Ultra plans
-        if (isArgonModel) {
-          if (isFree) continue;
-          const s = (modelId + ' ' + (modelData?.displayName || '') + ' ' + (modelData?.label || '') + ' ' + (modelData?.modelId || '') + ' ' + (modelData?.tagTitle || '') + ' ' + (modelData?.tagDescription || '')).toLowerCase();
-          const isArgonUnavailable = modelData?.disabled === true || modelData?.enabled === false || s.includes('disabled') || s.includes('unavailable');
-          if (isArgonUnavailable) continue;
-        }
+        const idLower = (modelId + ' ' + displayName).toLowerCase();
 
         const normId = normalizeModelKey(modelId);
         if (seenIds.has(normId)) continue;
         seenIds.add(normId);
 
-        // On Pro plan, Argon is separated into its own weekly-only bucket.
-        // On Ultra plan, Argon is merged into the Gemini bucket.
-        const isProArgon = isArgonModel && isPro;
-        const isGemini = !isProArgon && (isArgonModel || idLower.includes('gemini') || idLower.includes('flash'));
-        const isClaudeGpt = !isArgonModel && (idLower.includes('claude') || idLower.includes('gpt') || idLower.includes('opus') || idLower.includes('sonnet'));
+        const isGemini = idLower.includes('gemini') || idLower.includes('flash') || idLower.includes('argon');
+        const isClaudeGpt = !isGemini && (idLower.includes('claude') || idLower.includes('gpt') || idLower.includes('opus') || idLower.includes('sonnet'));
 
-        const knownWeeklyReset = isProArgon
-          ? argonGroup?.weekly?.resetTime
-          : isGemini
-            ? geminiGroup?.weekly?.resetTime
-            : isClaudeGpt
-              ? claudeGptGroup?.weekly?.resetTime
-              : undefined;
-        const known5HourReset = isProArgon
-          ? undefined
-          : isGemini
-            ? geminiGroup?.fiveHour?.resetTime
-            : isClaudeGpt
-              ? claudeGptGroup?.fiveHour?.resetTime
-              : undefined;
+        const knownWeeklyReset = isGemini
+          ? geminiGroup?.weekly?.resetTime
+          : isClaudeGpt
+            ? claudeGptGroup?.weekly?.resetTime
+            : undefined;
+        const known5HourReset = isGemini
+          ? geminiGroup?.fiveHour?.resetTime
+          : isClaudeGpt
+            ? claudeGptGroup?.fiveHour?.resetTime
+            : undefined;
         const resetTimeCandidate = modelData.quotaInfo?.resetTime || modelData.resetTime;
+        const isPlusWeeklyOnly = tierBadge === 'PLUS' && !geminiGroup?.fiveHour && !claudeGptGroup?.fiveHour;
         const classified = classifyQuotaWindow(
           modelId,
           displayName,
@@ -382,15 +328,13 @@ export class QuotaParser {
           modelData.description,
           knownWeeklyReset,
           known5HourReset,
-          isFree
+          isFree || isPlusWeeklyOnly
         );
-        const windowType: '5h' | 'weekly' | 'tab' | 'general' = isProArgon ? 'weekly' : classified.windowType;
-        const windowLabel = isProArgon ? 'Weekly Quota' : classified.windowLabel;
+        const windowType: '5h' | 'weekly' | 'tab' | 'general' = classified.windowType;
+        const windowLabel = classified.windowLabel;
 
         let targetBucket: QuotaBucket | undefined;
-        if (isProArgon) {
-          targetBucket = argonGroup?.weekly;
-        } else if (isGemini) {
+        if (isGemini) {
           targetBucket = windowType === '5h' ? (geminiGroup?.fiveHour || geminiGroup?.weekly) : (geminiGroup?.weekly || geminiGroup?.fiveHour);
         } else if (isClaudeGpt) {
           targetBucket = windowType === '5h' ? (claudeGptGroup?.fiveHour || claudeGptGroup?.weekly) : (claudeGptGroup?.weekly || claudeGptGroup?.fiveHour);
@@ -405,30 +349,20 @@ export class QuotaParser {
         if (hasModelQuota) {
           const rawModelResetTime = modelData.quotaInfo.resetTime;
           const rawModelFrac = Math.max(0, Math.min(1, modelData.quotaInfo.remainingFraction));
-
-          if (isProArgon) {
-            // For Argon on Pro plan, the model's authentic quotaInfo from Google API is ground truth
-            remainingFraction = rawModelFrac;
-            resetTime = rawModelResetTime || targetBucket?.resetTime;
+          const isDifferentCycle = targetBucket?.resetTime && rawModelResetTime
+            ? (new Date(targetBucket.resetTime).getTime() - new Date(rawModelResetTime).getTime() > 24 * 3600 * 1000)
+            : false;
+          const isPastResetTime = rawModelResetTime ? (new Date(rawModelResetTime).getTime() <= Date.now()) : false;
+          const isModelResetExpired = isPastResetTime && isDifferentCycle;
+          const modelQuotaFrac = isModelResetExpired ? 1.0 : rawModelFrac;
+          remainingFraction = targetBucket ? Math.min(modelQuotaFrac, targetBucket.remainingFraction) : modelQuotaFrac;
+          if (windowType === 'weekly' && targetBucket?.resetTime) {
+            resetTime = targetBucket.resetTime;
+          } else if (windowType === '5h' && rawModelResetTime && isResetTimeWithin5Hours(rawModelResetTime)) {
+            resetTime = isModelResetExpired ? undefined : rawModelResetTime;
           } else {
-            const isDifferentCycle = targetBucket?.resetTime && rawModelResetTime
-              ? (new Date(targetBucket.resetTime).getTime() - new Date(rawModelResetTime).getTime() > 24 * 3600 * 1000)
-              : false;
-            const isPastResetTime = rawModelResetTime ? (new Date(rawModelResetTime).getTime() <= Date.now()) : false;
-            const isModelResetExpired = isPastResetTime && isDifferentCycle;
-            const modelQuotaFrac = isModelResetExpired ? 1.0 : rawModelFrac;
-            remainingFraction = targetBucket ? Math.min(modelQuotaFrac, targetBucket.remainingFraction) : modelQuotaFrac;
-            if (windowType === 'weekly' && targetBucket?.resetTime) {
-              resetTime = targetBucket.resetTime;
-            } else if (windowType === '5h' && rawModelResetTime && isResetTimeWithin5Hours(rawModelResetTime)) {
-              resetTime = isModelResetExpired ? undefined : rawModelResetTime;
-            } else {
-              resetTime = (isModelResetExpired ? undefined : rawModelResetTime) || targetBucket?.resetTime;
-            }
+            resetTime = (isModelResetExpired ? undefined : rawModelResetTime) || targetBucket?.resetTime;
           }
-        } else if (isProArgon && typeof modelFraction === 'number') {
-          remainingFraction = modelFraction;
-          resetTime = modelData.resetTime || targetBucket?.resetTime;
         } else if (targetBucket) {
           remainingFraction = targetBucket.remainingFraction;
           resetTime = targetBucket.resetTime;
@@ -448,13 +382,11 @@ export class QuotaParser {
         parsedQuotas.push({
           id: modelId,
           displayName,
-          groupName: isProArgon
-            ? 'Argon Models'
-            : isGemini
-              ? 'Gemini Models'
-              : isClaudeGpt
-                ? 'Claude and GPT models'
-                : (targetBucket?.displayName || 'Other Models'),
+          groupName: isGemini
+            ? 'Gemini Models'
+            : isClaudeGpt
+              ? 'Claude and GPT models'
+              : (targetBucket?.displayName || 'Other Models'),
           description: targetBucket?.description || modelData.description,
           remainingFraction,
           percentage,
@@ -468,7 +400,7 @@ export class QuotaParser {
       }
     }
 
-    if (parsedQuotas.length === 0 && (geminiGroup || claudeGptGroup || argonGroup)) {
+    if (parsedQuotas.length === 0 && (geminiGroup || claudeGptGroup)) {
       if (geminiGroup) {
         const g5h = geminiGroup.fiveHour;
         const gWk = geminiGroup.weekly;
@@ -497,37 +429,6 @@ export class QuotaParser {
           windowType: 'weekly',
           windowLabel: 'Weekly Quota',
           disabled: gWk?.disabled ?? false
-        });
-        if (isUltra) {
-          parsedQuotas.push({
-            id: 'gemini-4-argon',
-            displayName: 'Gemini 4 Argon',
-            groupName: 'Gemini Models',
-            description: gWk?.description || 'Frontier reasoning model (merged into Gemini bucket on Ultra)',
-            remainingFraction: gWk ? gWk.remainingFraction : (g5h ? g5h.remainingFraction : 1.0),
-            percentage: gWk ? gWk.percentage : (g5h ? g5h.percentage : 100),
-            resetTime: gWk?.resetTime,
-            resetCountdown: gWk?.resetCountdown,
-            windowType: 'weekly',
-            windowLabel: 'Weekly Quota',
-            disabled: gWk?.disabled ?? false
-          });
-        }
-      }
-      if (isPro && argonGroup) {
-        const aWk = argonGroup.weekly;
-        parsedQuotas.push({
-          id: 'gemini-4-argon',
-          displayName: 'Gemini 4 Argon',
-          groupName: 'Argon Models',
-          description: aWk?.description || 'Dedicated weekly quota bucket for Argon on Pro plan',
-          remainingFraction: aWk ? aWk.remainingFraction : 1.0,
-          percentage: aWk ? aWk.percentage : 100,
-          resetTime: aWk?.resetTime,
-          resetCountdown: aWk?.resetCountdown,
-          windowType: 'weekly',
-          windowLabel: 'Weekly Quota',
-          disabled: aWk?.disabled ?? false
         });
       }
       if (claudeGptGroup) {
@@ -730,7 +631,7 @@ export class QuotaParser {
           disabled: false
         };
       }
-      if (!geminiGroup.fiveHour && !isFree) {
+      if (!geminiGroup.fiveHour && !isFree && tierBadge !== 'PLUS') {
         geminiGroup.fiveHour = {
           bucketId: 'gemini-5h',
           displayName: 'Five Hour Limit Remaining',
@@ -785,97 +686,8 @@ export class QuotaParser {
       }
     }
 
-    // Synchronize Argon Weekly bucket on Pro accounts (Argon is weekly-only on Pro, merged into Gemini on Ultra)
-    // ONLY if the Pro account actually has an Argon group or Argon models in its subscription
-    if (isPro) {
-      const argonModels = parsedQuotas.filter(
-        (q) => !q.disabled && ((q.groupName || '').toLowerCase().includes('argon') || (q.id + ' ' + q.displayName).toLowerCase().includes('argon'))
-      );
-      const isArgonGroupAvailable = Boolean(argonGroup?.weekly && !argonGroup.weekly.disabled && argonGroup.weekly.percentage >= 0);
-      const hasArgon = isArgonGroupAvailable || argonModels.length > 0;
-      if (hasArgon) {
-        if (!argonGroup) {
-          argonGroup = {
-            id: 'argon',
-            name: 'Argon Models',
-            description: 'Models within this group: Gemini 4 Argon (Weekly Quota)',
-            fiveHour: undefined,
-            buckets: []
-          };
-          quotaGroups.push(argonGroup);
-        }
-        if (argonModels.length > 0) {
-          const minArgonModel = argonModels.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev));
-          const rTime = minArgonModel.resetTime;
-          argonGroup.weekly = {
-            bucketId: 'argon-weekly',
-            displayName: 'Weekly Limit Remaining',
-            window: 'weekly',
-            remainingFraction: minArgonModel.remainingFraction,
-            percentage: Math.round(minArgonModel.remainingFraction * 100),
-            resetTime: rTime,
-            resetCountdown: rTime ? formatCountdown(rTime) : undefined,
-            description: 'Weekly plan limit for Argon models',
-            disabled: false
-          };
-        }
-        argonGroup.fiveHour = undefined;
-        argonGroup.buckets = argonGroup.weekly ? [argonGroup.weekly] : [];
-
-        // Ensure Gemini 4 Argon model entry exists in parsedQuotas for Pro accounts with Argon
-        if (argonGroup.weekly) {
-          const argonIdx = parsedQuotas.findIndex((q) => (q.id + ' ' + q.displayName).toLowerCase().includes('argon'));
-          if (argonIdx >= 0) {
-            parsedQuotas[argonIdx].remainingFraction = argonGroup.weekly.remainingFraction;
-            parsedQuotas[argonIdx].percentage = argonGroup.weekly.percentage;
-            parsedQuotas[argonIdx].resetTime = argonGroup.weekly.resetTime;
-            parsedQuotas[argonIdx].resetCountdown = argonGroup.weekly.resetCountdown;
-          } else {
-            parsedQuotas.push({
-              id: 'gemini-4-argon',
-              displayName: 'Gemini 4 Argon',
-              groupName: 'Argon Models',
-              description: argonGroup.weekly.description || 'Weekly plan limit for Argon models',
-              remainingFraction: argonGroup.weekly.remainingFraction,
-              percentage: argonGroup.weekly.percentage,
-              resetTime: argonGroup.weekly.resetTime,
-              resetCountdown: argonGroup.weekly.resetCountdown,
-              windowType: 'weekly',
-              windowLabel: 'Weekly Quota',
-              disabled: argonGroup.weekly.disabled ?? false
-            });
-            parsedQuotas = sortModelQuotas(parsedQuotas);
-          }
-        }
-      } else {
-        argonGroup = undefined;
-        const idx = quotaGroups.findIndex((g) => g.id === 'argon' || (g.name || '').toLowerCase().includes('argon'));
-        if (idx >= 0) quotaGroups.splice(idx, 1);
-        parsedQuotas = parsedQuotas.filter((q) => !(q.id + ' ' + q.displayName).toLowerCase().includes('argon'));
-      }
-    } else if (isUltra && geminiGroup) {
-      // On Ultra accounts, Argon is merged into the Gemini bucket
-      const hasArgonEntry = parsedQuotas.some((q) => (q.id + ' ' + q.displayName).toLowerCase().includes('argon'));
-      if (!hasArgonEntry) {
-        const gWk = geminiGroup.weekly;
-        const g5h = geminiGroup.fiveHour;
-        const targetB = gWk || g5h;
-        parsedQuotas.push({
-          id: 'gemini-4-argon',
-          displayName: 'Gemini 4 Argon',
-          groupName: 'Gemini Models',
-          description: targetB?.description || 'Merged into Gemini Models bucket on Ultra plan',
-          remainingFraction: targetB ? targetB.remainingFraction : 1.0,
-          percentage: targetB ? targetB.percentage : 100,
-          resetTime: targetB?.resetTime,
-          resetCountdown: targetB?.resetCountdown,
-          windowType: 'weekly',
-          windowLabel: 'Weekly Quota',
-          disabled: targetB?.disabled ?? false
-        });
-        parsedQuotas = sortModelQuotas(parsedQuotas);
-      }
-    }
+    // Note: Argon has been merged directly into the Gemini Models bucket by Google,
+    // so no separate Argon group or synthetic gemini-4-argon entry is maintained here.
 
 
 
@@ -1003,7 +815,6 @@ export class QuotaParser {
       quotaGroups,
       geminiGroup,
       claudeGptGroup,
-      argonGroup: (isPro && argonGroup?.weekly && !argonGroup.weekly.disabled && argonGroup.weekly.percentage >= 0) ? argonGroup : undefined,
       averagePercentage,
       fiveHourPercentage,
       weeklyPercentage,
@@ -1054,8 +865,11 @@ export class QuotaParser {
     // 1. Check direct authentic models map FIRST (from GetAvailableModels or retrieveUserQuota)
     if (rawResponse && rawResponse.models) {
       for (const [modelId, modelData] of Object.entries<any>(rawResponse.models)) {
-        const displayName = formatModelDisplayName(modelId, modelData.displayName);
+        const displayName = formatModelDisplayName(modelId, modelData.displayName || modelData.label);
         if (shouldIgnoreModel(modelId, displayName)) {
+          continue;
+        }
+        if (isModelUnavailableInPlan(modelId, modelData)) {
           continue;
         }
 

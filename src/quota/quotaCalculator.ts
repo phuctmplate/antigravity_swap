@@ -35,8 +35,6 @@ export function calculateAveragePercentage(quotas: ModelQuota[]): number {
   if (!quotas || quotas.length === 0) return 0;
   const valid = quotas.filter((q) => {
     if (q.disabled || q.percentage < 0) return false;
-    const nameLower = (q.id + ' ' + (q.displayName || '') + ' ' + (q.groupName || '')).toLowerCase();
-    if (nameLower.includes('argon')) return false;
     return true;
   });
   if (valid.length === 0) return 0;
@@ -74,6 +72,7 @@ export function getAccountTierWeight(
   if (badge === 'ULTRA' || type.includes('ultra')) return TIER_WEIGHTS.ULTRA;
   if (badge === 'AI PREMIUM' || type.includes('premium')) return TIER_WEIGHTS['AI PREMIUM'];
   if (badge === 'PRO' || type.includes('pro')) return TIER_WEIGHTS.PRO;
+  if (badge === 'PLUS' || type.includes('plus')) return TIER_WEIGHTS.PLUS;
   return TIER_WEIGHTS.FREE;
 }
 
@@ -138,7 +137,7 @@ export function calculateOverallSummary(accounts: AccountInfo[]): OverallQuotaSu
 
   for (const acc of accounts) {
     const isFree = !acc.tierBadge || acc.tierBadge === 'STANDARD FREE';
-    if (!isFree) {
+    if (!isFree && acc.tierBadge !== 'PLUS') {
       proCount++;
     }
 

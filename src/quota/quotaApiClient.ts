@@ -101,8 +101,7 @@ export class QuotaApiClient {
       if (projectId || Object.keys(tierData).length > 0) break;
     }
 
-    const isPooled = !projectId || projectId === 'aicode-consumers';
-    const body = isPooled ? {} : { project: projectId };
+    const body = projectId ? { project: projectId } : {};
 
     // 3. Fetch live model quotas via /v1internal:retrieveUserQuota
     // daily-cloudcode-pa provides authentic real-time 5-hour rolling consumption and reset times for Gemini models
