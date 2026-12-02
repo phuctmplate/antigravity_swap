@@ -37,15 +37,16 @@
    - **Cache reuse**: Background heartbeat ticks keep `projectCache` (`clearProjectCache = false`); explicit manual refreshes and manual/forced switches clear `projectCache` (`clearProjectCache = true`).
 
 2. **Local IDE Quota Polling (`StatusBarService` + `IdeLocalAgyClient`)**:
-   - Reads local `agy.exe` process memory (`forceRefresh: false`, zero upstream traffic) every **`5s`** (`IDE_PASSIVE_QUOTA_POLL_MS`).
-   - Triggers an active `agy.exe` sync (`forceRefresh: true`) only after **`20s`** when VS Code window is focused (`ACTIVE_FORCE_REFRESH_THRESHOLD_MS`) or `35s` when unfocused, coordinated across IDE windows via `~/.antigravity-swap/.ide-quota-cache.json` and `.ide-quota-cache.lock`.
+   - Reads local `agy.exe` process memory (`forceRefresh: false`, zero upstream traffic, `isForced: false`) every **`5s`** (`IDE_PASSIVE_QUOTA_POLL_MS`).
+   - Triggers an active `agy.exe` sync (`forceRefresh: true`, `isForced: true`) only after **`20s`** when VS Code window is focused (`ACTIVE_FORCE_REFRESH_THRESHOLD_MS`) or `35s` when unfocused, coordinated across IDE windows via `~/.antigravity-swap/.ide-quota-cache.json` and `.ide-quota-cache.lock`.
+   - **Strict source isolation**: Sidebar renders Direct API data; Status Bar renders only live `agy.exe` IDE active data (`IDE Syncing...` when unavailable — never falling back to active account API metrics). Under-the-hood reconciliation runs strictly inside `AccountAutoSwitcher`.
 
 ---
 
 ## 3. Multi-Instance Coordination & Disk Sync
 
 Shared state lives in `~/.antigravity-swap/` and VS Code `globalState` / `SecretStorage`, coordinated across open IDE windows via `DistributedSyncManager` and `AccountStorage`:
-- **Distributed refresh lease (`.refresh-lease.json`)**: `tryAcquireRefreshLease` serializes background quota fetches across windows with `15s` TTL, **`5s` async keep-alive** (`LEASE_KEEP_ALIVE_INTERVAL_MS`), and cooldown aligned with the `30s` heartbeat so multiple windows do not duplicate upstream API calls.
+- **Distributed refresh lease (`.refresh-lease.json`)**: `tryAcquireRefreshLease` serializes background quota fetches across windows with `15s` TTL, **`5s` async keep-alive** (`LEASE_KEEP_ALIVE_INTERVAL_MS`), a **`90s` hard ceiling** (`MAX_LEASE_HOLD_MS` auto-releasing hung/expired holds), dead-PID takeover via `isProcessAlive`, and cooldown aligned with the `30s` heartbeat. `renewRefreshLease` only extends an active `FETCHING` lease already owned by the current PID (never creating an orphan lock when `IDLE`).
 - **Disk & secret watchers**: Watches `accounts.json` and `SecretStorage`; incoming external writes trigger `mergeWithDiskAccounts`, reconciling quota timestamps (`lastRefreshedAt`) and tokens so newer refreshes from any window survive without clobbering.
 - **Switch coordination (`.switch-lock.json`, `.switch-event.json`, `.oauth-event.json`)**:
   - `.switch-lock.json` signals an in-flight account switch + IDE verification across all windows.
@@ -69,9 +70,12 @@ Shared state lives in `~/.antigravity-swap/` and VS Code `globalState` / `Secret
 ## 5. Bidirectional Auto-Switch & Cooldowns
 
 `AccountAutoSwitcher` triggers switches from two independent signals and prevents ping-pong loops across the pool:
-1. **Dual Triggers**:
-   - **API trigger (`checkAutoSwitch`)**: Fires when active target instant quota <= threshold; guarded by a **secondary `agy.exe` IDE check** so stale API caches do not force unnecessary switches when the IDE still shows healthy quota.
-   - **Static IDE trigger (`handleIdeQuotaEvaluation`)**: Fires when `agy.exe` reports quota <= threshold for an email verified against the live IDE session (`verifiedIdeEmails`).
+1. **Confidence-Scored Quota Reconciliation (`reconcileActiveQuota` in `src/quota/quotaReconciler.ts`)**:
+   - Evaluates per-bucket (`gemini_5h`, `gemini_weekly`, `claude_5h`, `claude_weekly`) between Direct API and local IDE (`agy.exe`) before computing modulated target quotas:
+     - **Reset-time precision (`ResetTimePrecision`)**: Tracks `'exact'` (server ISO timestamp with seconds), `'coarse_min'`, `'coarse_hour'` (from `description`), or `'none'`. Exact `resetTime` is borrowed from API when IDE lacks precision.
+     - **Expired & Epoch Guards**: Buckets past `resetTime` (`> 5s` exact grace, `> 3m` coarse-min) normalize internally to `100%` (zero depletion weight). Different reset epochs (`> 2m` tolerance, or `> 2h` if `coarse_hour`) resolve to the newer cycle **only when** the older cycle's `resetTime` has actually ended or reached boundary (`<= tolMs` from `now`) and the newer cycle has `>=` quota; if one side still has active mid-cycle time remaining (`> tolMs`), any higher-percentage drifted-timer source (regardless of percentage: `100%`, `45%`, etc.) receives a `-20` cycle-desync penalty instead of an epoch win.
+     - **Confidence scoring ($0..100$)**: Combines Base (`API 85`, `IDE forced/verified 80`, `IDE passive 55`), Age decay (`0..50`), Post-switch IDE settle penalty (`-40` inside `15s`), Reset grounding (`+10/-20`), Same-cycle Monotonic Burn bonus (`+25` for lower pct inside active cycle), and Near-Reset clock-skew penalty (`-25` within `45s` when one side already reports `100%`).
+     - **Decision & Active Tie-Breaker**: Switches immediately if consensus or decisive winner (`gap >= 20`, `score >= 60`, even if `< 20s` remains to reset) — except on a full-jump mismatch (`<= threshold` vs `>= 98%`) when either snapshot is unforced or `> 5s` old, which forces a tie-breaker so surprise mid-cycle bonus resets update both sides before deciding. On ambiguous threshold conflicts, near-reset skew, or full-jump mismatches, runs **parallel `forceRefreshActiveApi` + `getIdeActiveQuota({ forceRefresh: true, bypassSharedCache: true })`** (`15s` cooldown `TIE_BREAKER_COOLDOWN_MS`) before deciding.
 2. **Guards**: Skips during `isStartupSyncing`, `isAutoSwitchInProgress`, active `.switch-lock.json`, or `15s` post-switch settle cooldown (for non-manual switches).
 3. **Candidate Selection & JIT Probe**:
    - Excludes active, banned, auth-failed, quarantined (`60s` `CANDIDATE_FAILURE_COOLDOWN_MS`), and `depletedAccountsUntil` accounts.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.3 (2026-12-02)
+
+- **More Accurate Auto-Switch**: Applied a confidence-based quota reconciliation algorithm between API and IDE metrics to improve auto-switch decision accuracy.
+- **Reliable Background Quota Refresh**: Fixed an issue where the distributed refresh lease could remain locked across windows and stall periodic quota updates.
+- **More Accurate Status Bar Quota Sync**: Fixed an issue where Status Bar IDE quota updates could fall out of sync, ensuring reliable real-time accuracy with Antigravity IDE.
+
 ## 3.1.2 (2026-12-01)
 
 - **Accurate Free-Tier Quota Reading**: Fixed Free-tier quota polling so remaining balances reflect real-time usage instead of always appearing at 100%.
