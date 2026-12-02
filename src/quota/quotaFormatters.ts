@@ -63,13 +63,16 @@ export function parseCountdownFromDescription(desc?: string): string | undefined
 }
 
 /**
- * Synthesizes a future ISO date string from description duration if resetTime is missing or invalid.
+ * Synthesizes a future ISO date string from description duration along with its resolution precision.
+ * Coarse descriptions without minutes/seconds only provide hour-level precision.
  */
-export function synthesizeResetTimeFromDescription(desc?: string): string | undefined {
-  if (!desc || typeof desc !== 'string') return undefined;
+export function synthesizeResetTimeWithPrecision(
+  desc?: string
+): { resetTime?: string; precision: 'coarse_min' | 'coarse_hour' | 'none' } {
+  if (!desc || typeof desc !== 'string') return { precision: 'none' };
 
   const match = desc.match(/(?:fully refresh in|refreshes in|refresh in|resets in)\s+([^.]+)/i);
-  if (!match) return undefined;
+  if (!match) return { precision: 'none' };
 
   const raw = match[1].trim();
   const daysMatch = raw.match(/(\d+)\s*(?:days?|d)\b/i);
@@ -81,9 +84,20 @@ export function synthesizeResetTimeFromDescription(desc?: string): string | unde
   const mins = minsMatch ? parseInt(minsMatch[1], 10) : 0;
 
   const totalMs = (days * 24 * 60 + hours * 60 + mins) * 60 * 1000;
-  if (totalMs <= 0) return undefined;
+  if (totalMs <= 0) return { precision: 'none' };
 
-  return new Date(Date.now() + totalMs).toISOString();
+  const precision = minsMatch ? 'coarse_min' : 'coarse_hour';
+  return {
+    resetTime: new Date(Date.now() + totalMs).toISOString(),
+    precision
+  };
+}
+
+/**
+ * Synthesizes a future ISO date string from description duration if resetTime is missing or invalid.
+ */
+export function synthesizeResetTimeFromDescription(desc?: string): string | undefined {
+  return synthesizeResetTimeWithPrecision(desc).resetTime;
 }
 
 /**

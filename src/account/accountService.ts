@@ -64,12 +64,16 @@ export class AccountService {
       getActiveAccount: () => this.getActiveAccount(),
       switchAccount: (email: string, isManual?: boolean, isSilent?: boolean, force?: boolean) => this.switchAccount(email, isManual, isSilent, force),
       addAccountViaOAuth: () => this.addAccountViaOAuth(),
-      getIdeActiveQuota: (opts?: { forceRefresh?: boolean }) => {
+      getIdeActiveQuota: (opts?: { forceRefresh?: boolean; bypassSharedCache?: boolean }) => {
         const activeEmail = this.getActiveAccount()?.email;
         return this.quotaService.fetchActiveAccountQuotaFromIde(2500, opts?.forceRefresh ?? false, {
           expectedEmail: activeEmail,
-          skipCacheRead: true
+          skipCacheRead: true,
+          bypassSharedCache: opts?.bypassSharedCache
         });
+      },
+      forceRefreshActiveApi: async (email: string) => {
+        await this.quotaSync.refreshAccountQuota(email, true, false, true);
       },
       isStartupSyncing: () => this.isStartupSyncing,
       isIdeQuotaVerified: (email: string) => this.isIdeQuotaVerified(email),

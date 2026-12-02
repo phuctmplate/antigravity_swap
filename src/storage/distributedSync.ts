@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
-import { CONFIG_KEYS, EXTENSION_DEFAULTS } from '../constants';
+import { EXTENSION_DEFAULTS } from '../constants';
+import { isProcessAlive } from '../quota';
 
 export class DistributedSyncManager {
   private lastProcessedOAuthTimestamp = 0;
@@ -239,6 +240,7 @@ export class DistributedSyncManager {
     return {
       dispose: () => {
         if (debounceTimer) clearTimeout(debounceTimer);
+        this.stopLeaseKeepAlive();
         if (this.fileWatcher) {
           try { this.fileWatcher.close(); } catch {}
         }
@@ -250,6 +252,13 @@ export class DistributedSyncManager {
   private leaseKeepAliveTimer?: NodeJS.Timeout;
   private static readonly LEASE_KEEP_ALIVE_INTERVAL_MS = 5000;
   private static readonly LOCK_TTL_MS = 15000;
+  private static readonly MAX_LEASE_HOLD_MS = 90000;
+
+  private getLeasePaths(): { dir: string; leaseFile: string } {
+    const accountsPath = this.getAccountsFilePath();
+    const dir = accountsPath ? path.dirname(accountsPath) : path.join(os.homedir(), '.antigravity-swap');
+    return { dir, leaseFile: path.join(dir, '.refresh-lease.json') };
+  }
 
   public getHeartbeatIntervalSeconds(): number {
     return EXTENSION_DEFAULTS.DEFAULT_HEARTBEAT_SECONDS;
@@ -258,7 +267,7 @@ export class DistributedSyncManager {
   /**
    * Starts an asynchronous 5-second keep-alive timer while holding the active refresh lease.
    * Periodically updates startedAt to signal to other IDE instances that this instance is actively alive,
-   * avoiding blocking the event loop or parallel operations.
+   * auto-expiring at MAX_LEASE_HOLD_MS to prevent permanent deadlocks.
    */
   private startLeaseKeepAlive(): void {
     this.stopLeaseKeepAlive();
@@ -279,34 +288,51 @@ export class DistributedSyncManager {
 
   /**
    * Non-blocking asynchronous lease heartbeat update.
+   * Enforces MAX_LEASE_HOLD_MS cap and stops/releases if lease is no longer owned or held too long.
    */
   public async renewRefreshLeaseAsync(): Promise<void> {
-    const dir = path.join(os.homedir(), '.antigravity-swap');
-    const leaseFile = path.join(dir, '.refresh-lease.json');
+    const { leaseFile } = this.getLeasePaths();
     try {
       const content = await fs.promises.readFile(leaseFile, 'utf-8').catch(() => null);
-      if (content) {
-        const lease = JSON.parse(content);
-        if (lease.status === 'FETCHING' && lease.pid === process.pid) {
-          await fs.promises.writeFile(
-            leaseFile,
-            JSON.stringify({ ...lease, startedAt: Date.now() }),
-            'utf-8'
-          );
-        }
+      if (!content) {
+        this.stopLeaseKeepAlive();
+        return;
       }
+      const lease = JSON.parse(content);
+      if (lease.status !== 'FETCHING' || lease.pid !== process.pid) {
+        this.stopLeaseKeepAlive();
+        return;
+      }
+      const now = Date.now();
+      const acquiredAt = typeof lease.acquiredAt === 'number'
+        ? lease.acquiredAt
+        : (typeof lease.startedAt === 'number' ? lease.startedAt : now);
+      if (now - acquiredAt > DistributedSyncManager.MAX_LEASE_HOLD_MS) {
+        this.stopLeaseKeepAlive();
+        await fs.promises.writeFile(
+          leaseFile,
+          JSON.stringify({ status: 'IDLE', lastCompletedAt: now, pid: process.pid }),
+          'utf-8'
+        );
+        return;
+      }
+      await fs.promises.writeFile(
+        leaseFile,
+        JSON.stringify({ ...lease, acquiredAt, startedAt: now }),
+        'utf-8'
+      );
     } catch {}
   }
 
   /**
    * Attempts to acquire a distributed refresh lease across multiple IDE windows.
-   * Prevents duplicate simultaneous API calls and enforces cooldown periods matching heartbeat settings.
+   * Prevents duplicate simultaneous API calls and self-recovers from dead PIDs, expired TTL, or MAX_LEASE_HOLD_MS caps.
    */
   public tryAcquireRefreshLease(force = false): boolean {
-    const dir = path.join(os.homedir(), '.antigravity-swap');
-    const leaseFile = path.join(dir, '.refresh-lease.json');
+    const { dir, leaseFile } = this.getLeasePaths();
     const now = Date.now();
     const LOCK_TTL_MS = DistributedSyncManager.LOCK_TTL_MS;
+    const MAX_HOLD_MS = DistributedSyncManager.MAX_LEASE_HOLD_MS;
     const heartbeatSec = this.getHeartbeatIntervalSeconds();
     const COOLDOWN_MS = Math.max(5000, (heartbeatSec * 1000) - 2000);
 
@@ -316,7 +342,7 @@ export class DistributedSyncManager {
 
     if (force) {
       try {
-        fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', startedAt: now, pid: process.pid }), 'utf-8');
+        fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', acquiredAt: now, startedAt: now, pid: process.pid }), 'utf-8');
         this.startLeaseKeepAlive();
         return true;
       } catch {
@@ -329,11 +355,16 @@ export class DistributedSyncManager {
         const raw = fs.readFileSync(leaseFile, 'utf-8');
         const lease = JSON.parse(raw);
         const startedAt = typeof lease.startedAt === 'number' ? lease.startedAt : 0;
+        const acquiredAt = typeof lease.acquiredAt === 'number' ? lease.acquiredAt : startedAt;
         const lastCompletedAt = typeof lease.lastCompletedAt === 'number' ? lease.lastCompletedAt : 0;
 
-        // Check if an active request is in-flight within TTL
-        if (lease.status === 'FETCHING' && (now - startedAt) < LOCK_TTL_MS) {
-          return false;
+        if (lease.status === 'FETCHING') {
+          const ownerAlive = typeof lease.pid === 'number' && isProcessAlive(lease.pid);
+          const withinTtl = (now - startedAt) < LOCK_TTL_MS;
+          const withinMaxHold = (now - acquiredAt) < MAX_HOLD_MS;
+          if (ownerAlive && withinTtl && withinMaxHold) {
+            return false;
+          }
         }
 
         // Check if a refresh was recently completed within cooldown
@@ -342,7 +373,7 @@ export class DistributedSyncManager {
         }
       }
 
-      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', startedAt: now, pid: process.pid }), 'utf-8');
+      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', acquiredAt: now, startedAt: now, pid: process.pid }), 'utf-8');
       this.startLeaseKeepAlive();
       return true;
     } catch {
@@ -351,11 +382,40 @@ export class DistributedSyncManager {
   }
 
   /**
-   * Synchronously extends the heartbeat timestamp of an active refresh lease.
+   * Synchronously extends the heartbeat timestamp ONLY if this PID currently holds an active FETCHING lease.
+   * Never creates a new orphan FETCHING lease or keep-alive timer when IDLE or owned by another instance.
    */
   public renewRefreshLease(): void {
-    const dir = path.join(os.homedir(), '.antigravity-swap');
-    const leaseFile = path.join(dir, '.refresh-lease.json');
+    const { leaseFile } = this.getLeasePaths();
+    try {
+      if (!fs.existsSync(leaseFile)) {
+        this.stopLeaseKeepAlive();
+        return;
+      }
+      const raw = fs.readFileSync(leaseFile, 'utf-8');
+      const lease = JSON.parse(raw);
+      if (lease.status !== 'FETCHING' || lease.pid !== process.pid) {
+        this.stopLeaseKeepAlive();
+        return;
+      }
+      const now = Date.now();
+      const acquiredAt = typeof lease.acquiredAt === 'number'
+        ? lease.acquiredAt
+        : (typeof lease.startedAt === 'number' ? lease.startedAt : now);
+      if (now - acquiredAt > DistributedSyncManager.MAX_LEASE_HOLD_MS) {
+        this.releaseRefreshLease();
+        return;
+      }
+      fs.writeFileSync(leaseFile, JSON.stringify({ ...lease, acquiredAt, startedAt: now }), 'utf-8');
+    } catch {}
+  }
+
+  /**
+   * Releases the distributed refresh lease after completing API quota fetches.
+   */
+  public releaseRefreshLease(): void {
+    this.stopLeaseKeepAlive();
+    const { dir, leaseFile } = this.getLeasePaths();
     try {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -363,27 +423,15 @@ export class DistributedSyncManager {
       if (fs.existsSync(leaseFile)) {
         const raw = fs.readFileSync(leaseFile, 'utf-8');
         const lease = JSON.parse(raw);
-        if (lease.status === 'FETCHING' && lease.pid === process.pid) {
-          fs.writeFileSync(leaseFile, JSON.stringify({ ...lease, startedAt: Date.now() }), 'utf-8');
-          this.startLeaseKeepAlive();
+        // Never overwrite another live PID's active FETCHING lock
+        if (
+          lease.status === 'FETCHING' &&
+          typeof lease.pid === 'number' &&
+          lease.pid !== process.pid &&
+          isProcessAlive(lease.pid)
+        ) {
           return;
         }
-      }
-      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', startedAt: Date.now(), pid: process.pid }), 'utf-8');
-      this.startLeaseKeepAlive();
-    } catch {}
-  }
-
-  /**
-   * Releases the distributed refresh lease after completing API quota fetches or auto-switch operations.
-   */
-  public releaseRefreshLease(): void {
-    this.stopLeaseKeepAlive();
-    const dir = path.join(os.homedir(), '.antigravity-swap');
-    const leaseFile = path.join(dir, '.refresh-lease.json');
-    try {
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
       }
       fs.writeFileSync(leaseFile, JSON.stringify({ status: 'IDLE', lastCompletedAt: Date.now(), pid: process.pid }), 'utf-8');
     } catch {}

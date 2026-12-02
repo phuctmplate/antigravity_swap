@@ -3,10 +3,10 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { execSync } from 'child_process';
-import { QuotaGroup, QuotaBucket } from '../types';
+import { QuotaGroup, QuotaBucket, ResetTimePrecision } from '../types';
 import { calculateModulatedInstantQuota } from './quotaCalculator';
 import { is5HourBucket, isWeeklyBucket } from './quotaClassifier';
-import { formatCountdown, parseCountdownFromDescription } from './quotaFormatters';
+import { formatCountdown, parseCountdownFromDescription, synthesizeResetTimeWithPrecision } from './quotaFormatters';
 import { SAFE_WEEKLY_THRESHOLDS, MODEL_WEIGHTS } from '../constants';
 
 export interface LocalAgyHubInfo {
@@ -131,21 +131,73 @@ function readSharedIdeQuotaCache(cachePath: string): SharedIdeQuotaCacheEntry | 
   }
 }
 
-function writeSharedIdeQuotaCache(cachePath: string, entry: SharedIdeQuotaCacheEntry): void {
+const SHARED_CACHE_WRITE_LOCK_TTL_MS = 1500;
+
+function writeSharedIdeQuotaCache(
+  cachePath: string,
+  entry: SharedIdeQuotaCacheEntry,
+  alreadyHoldsLock = false
+): void {
+  const lockPath = getLockFilePath(cachePath);
+  let acquiredLock = false;
+
+  if (!alreadyHoldsLock) {
+    acquiredLock = tryAcquireIdeQuotaLock(lockPath, SHARED_CACHE_WRITE_LOCK_TTL_MS);
+    if (!acquiredLock) {
+      return;
+    }
+  }
+
+  let tmpPath: string | undefined;
   try {
     const dir = path.dirname(cachePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmpPath = path.join(dir, `.ide-quota-cache.${process.pid}.${Date.now()}.tmp`);
-    fs.writeFileSync(tmpPath, JSON.stringify(entry), 'utf8');
+
+    // Prevent stale/older snapshot from overwriting a newer snapshot for the same account.
+    const existing = readSharedIdeQuotaCache(cachePath);
+    const sameEmail =
+      existing?.email &&
+      entry.email &&
+      existing.email.trim().toLowerCase() === entry.email.trim().toLowerCase();
+    if (
+      sameEmail &&
+      typeof existing?.timestamp === 'number' &&
+      typeof entry.timestamp === 'number'
+    ) {
+      if (existing.timestamp > entry.timestamp) {
+        return;
+      }
+      if (existing.timestamp === entry.timestamp && existing.data?.isForced && !entry.data?.isForced) {
+        return;
+      }
+    }
+
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const tmpFile = path.join(dir, `.ide-quota-cache.${process.pid}.${Date.now()}.${suffix}.tmp`);
+    tmpPath = tmpFile;
+    fs.writeFileSync(tmpFile, JSON.stringify(entry), 'utf8');
+
     try {
-      fs.renameSync(tmpPath, cachePath);
+      fs.renameSync(tmpFile, cachePath);
+      tmpPath = undefined;
     } catch {
-      fs.writeFileSync(cachePath, JSON.stringify(entry), 'utf8');
+      // Retry rename once if a Windows reader transiently held cachePath; never fall back to raw truncate write.
+      try {
+        fs.renameSync(tmpFile, cachePath);
+        tmpPath = undefined;
+      } catch {}
+    }
+  } catch {
+  } finally {
+    if (tmpPath) {
       try { fs.unlinkSync(tmpPath); } catch {}
     }
-  } catch {}
+    if (acquiredLock) {
+      releaseIdeQuotaLock(lockPath);
+    }
+  }
 }
 
 export interface IdeActiveQuotaResult {
@@ -154,6 +206,8 @@ export interface IdeActiveQuotaResult {
   userTier?: { id?: string; name?: string; description?: string };
   planInfo?: { teamsTier?: string; planName?: string };
   fetchedAt?: number;
+  /** True when retrieved with forceRefresh: true against agy.exe; false when passive RAM poll. */
+  isForced?: boolean;
   geminiGroup?: QuotaGroup;
   claudeGptGroup?: QuotaGroup;
   geminiInstantPercentage: number;
@@ -522,33 +576,32 @@ export async function fetchActiveAccountQuotaFromIde(
       const weeklyBucketRaw = g.buckets?.find((b: any) => isWeeklyBucket(b.window, b.bucketId, b.displayName));
       const fiveHourBucketRaw = g.buckets?.find((b: any) => is5HourBucket(b.window, b.bucketId, b.displayName));
 
-      const weekly: QuotaBucket | undefined = weeklyBucketRaw
-        ? {
-            bucketId: weeklyBucketRaw.bucketId,
-            displayName: weeklyBucketRaw.displayName || 'Weekly Limit Remaining',
-            window: 'weekly',
-            percentage: Math.round((weeklyBucketRaw.remainingFraction ?? 0) * 100),
-            remainingFraction: weeklyBucketRaw.remainingFraction ?? 0,
-            resetTime: weeklyBucketRaw.resetTime,
-            resetCountdown:
-              parseCountdownFromDescription(weeklyBucketRaw.description) ||
-              (weeklyBucketRaw.resetTime ? formatCountdown(weeklyBucketRaw.resetTime) : undefined)
-          }
-        : undefined;
+      const buildIdeBucket = (raw: any, window: '5h' | 'weekly'): QuotaBucket | undefined => {
+        if (!raw) return undefined;
+        let resetTime: string | undefined = raw.resetTime;
+        let resetTimePrecision: ResetTimePrecision = resetTime ? 'exact' : 'none';
+        if (!resetTime && raw.description) {
+          const synthesized = synthesizeResetTimeWithPrecision(raw.description);
+          resetTime = synthesized.resetTime;
+          resetTimePrecision = synthesized.precision;
+        }
+        return {
+          bucketId: raw.bucketId,
+          displayName: raw.displayName || (window === '5h' ? 'Five Hour Limit Remaining' : 'Weekly Limit Remaining'),
+          window,
+          percentage: Math.round((raw.remainingFraction ?? 0) * 100),
+          remainingFraction: raw.remainingFraction ?? 0,
+          resetTime,
+          resetTimePrecision,
+          description: raw.description,
+          resetCountdown:
+            parseCountdownFromDescription(raw.description) ||
+            (raw.resetTime ? formatCountdown(raw.resetTime) : undefined)
+        };
+      };
 
-      const fiveHour: QuotaBucket | undefined = fiveHourBucketRaw
-        ? {
-            bucketId: fiveHourBucketRaw.bucketId,
-            displayName: fiveHourBucketRaw.displayName || 'Five Hour Limit Remaining',
-            window: '5h',
-            percentage: Math.round((fiveHourBucketRaw.remainingFraction ?? 0) * 100),
-            remainingFraction: fiveHourBucketRaw.remainingFraction ?? 0,
-            resetTime: fiveHourBucketRaw.resetTime,
-            resetCountdown:
-              parseCountdownFromDescription(fiveHourBucketRaw.description) ||
-              (fiveHourBucketRaw.resetTime ? formatCountdown(fiveHourBucketRaw.resetTime) : undefined)
-          }
-        : undefined;
+      const weekly = buildIdeBucket(weeklyBucketRaw, 'weekly');
+      const fiveHour = buildIdeBucket(fiveHourBucketRaw, '5h');
 
       if (isGemini && geminiGroup) {
         if (weekly && (!geminiGroup.weekly || weekly.remainingFraction < geminiGroup.weekly.remainingFraction)) {
@@ -626,6 +679,7 @@ export async function fetchActiveAccountQuotaFromIde(
           }
         : undefined,
       fetchedAt,
+      isForced: forceRefresh,
       geminiGroup,
       claudeGptGroup,
       geminiInstantPercentage: geminiInstant ?? 0,
@@ -635,12 +689,16 @@ export async function fetchActiveAccountQuotaFromIde(
       rawGroups
     };
 
-    if (!options?.bypassSharedCache) {
-      writeSharedIdeQuotaCache(cachePath, {
-        email,
-        timestamp: fetchedAt,
-        data: result
-      });
+    if (forceRefresh && !options?.bypassSharedCache) {
+      writeSharedIdeQuotaCache(
+        cachePath,
+        {
+          email,
+          timestamp: fetchedAt,
+          data: result
+        },
+        acquiredLock
+      );
     }
 
     return result;

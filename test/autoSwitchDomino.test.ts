@@ -326,10 +326,12 @@ test('Candidate Switch Failure Fallback (Max 2 Attempts)', async (t) => {
     assert.strictEqual(mockCtx.getActiveAccount()?.email, 'cand1@example.com', 'Recovering cand1 via relogin clears 2-failure pause and allows auto-switch to resume onto cand1');
   });
 
-  await t.test('Scenario 3: Secondary IDE Quota Guard protects against stale/misleading API responses', async () => {
-    // API thinks active account is at 3% (below threshold 5%), but IDE Language Server reports 80% remaining
+  await t.test('Scenario 3: Reconciler trusts fresh IDE over stale API to block false switches, and triggers active tie-breaker cleanly', async () => {
+    // Stale API (95s old) thinks active account is at 3% (<= 5%), while fresh forced IDE (0s old) reports 80% remaining
+    const activeAcc = createMockAccount('acc-active', 'active@example.com', 'Active Account', 'PRO', 3, true);
+    activeAcc.lastRefreshedAt = new Date(Date.now() - 95000).toISOString();
     accounts = [
-      createMockAccount('acc-active', 'active@example.com', 'Active Account', 'PRO', 3, true),
+      activeAcc,
       createMockAccount('acc-cand1', 'cand1@example.com', 'Candidate 1', 'PRO', 90, false)
     ];
 
@@ -346,14 +348,24 @@ test('Candidate Switch Failure Fallback (Max 2 Attempts)', async (t) => {
       addAccountViaOAuth: async () => null,
       getIdeActiveQuota: async () => {
         ideQuotaCalls++;
-        // IDE Language Server returns healthy 80% quota for the active account
+        const future5h = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+        const futureWk = new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString();
         return {
           email: 'active@example.com',
+          fetchedAt: Date.now(),
+          isForced: true,
           geminiInstantPercentage: 80,
           claudeInstantPercentage: 85,
           accountInstantPercentage: 81,
           overallQuotaPercentage: 80,
-          rawGroups: []
+          geminiGroup: {
+            id: 'gemini',
+            name: 'Gemini Models',
+            fiveHour: { bucketId: 'gemini-5h', displayName: '5h', window: '5h', percentage: 80, remainingFraction: 0.8, resetTime: future5h },
+            weekly: { bucketId: 'gemini-weekly', displayName: 'wk', window: 'weekly', percentage: 80, remainingFraction: 0.8, resetTime: futureWk },
+            buckets: []
+          },
+          rawGroups: [{ displayName: 'Gemini Models', buckets: [] }]
         };
       }
     };
@@ -361,21 +373,32 @@ test('Candidate Switch Failure Fallback (Max 2 Attempts)', async (t) => {
     const autoSwitcher = new AccountAutoSwitcher(mockStorage, mockCtxWithIdeGuard);
     await autoSwitcher.checkAutoSwitch();
 
-    // Verification: Secondary guard must have intercepted the switch and prevented it!
-    assert.strictEqual(ideQuotaCalls, 1, 'Should have checked IDE quota as 2nd layer guard');
-    assert.strictEqual(switchedTo, null, 'Must NOT switch because IDE confirmed active account is still healthy (81% > 5%)');
+    // Verification: Fresh forced IDE decisively outranks stale 95s API -> switch aborted!
+    assert.strictEqual(ideQuotaCalls, 1, 'Should have checked IDE quota during reconciliation');
+    assert.strictEqual(switchedTo, null, 'Must NOT switch when fresh forced IDE is healthy (80%) against stale API (3%)');
     const active = mockCtxWithIdeGuard.getActiveAccount();
     assert.strictEqual(active?.email, 'active@example.com', 'Active account remains unchanged');
 
     // Now test when IDE also confirms low quota (e.g. 2%)
     mockCtxWithIdeGuard.getIdeActiveQuota = async () => {
+      const future5h = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+      const futureWk = new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString();
       return {
         email: 'active@example.com',
+        fetchedAt: Date.now(),
+        isForced: true,
         geminiInstantPercentage: 2,
         claudeInstantPercentage: 2,
         accountInstantPercentage: 2,
         overallQuotaPercentage: 2,
-        rawGroups: []
+        geminiGroup: {
+          id: 'gemini',
+          name: 'Gemini Models',
+          fiveHour: { bucketId: 'gemini-5h', displayName: '5h', window: '5h', percentage: 2, remainingFraction: 0.02, resetTime: future5h },
+          weekly: { bucketId: 'gemini-weekly', displayName: 'wk', window: 'weekly', percentage: 2, remainingFraction: 0.02, resetTime: futureWk },
+          buckets: []
+        },
+        rawGroups: [{ displayName: 'Gemini Models', buckets: [] }]
       };
     };
 

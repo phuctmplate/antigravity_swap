@@ -1,5 +1,7 @@
 export type QuotaWindowType = '5h' | 'weekly' | 'tab' | 'general';
 
+export type ResetTimePrecision = 'exact' | 'coarse_min' | 'coarse_hour' | 'none';
+
 export interface QuotaBucket {
   bucketId: string;
   displayName: string;
@@ -7,6 +9,7 @@ export interface QuotaBucket {
   remainingFraction: number; // 0.0 to 1.0
   percentage: number; // 0 to 100
   resetTime?: string; // ISO string
+  resetTimePrecision?: ResetTimePrecision;
   resetCountdown?: string; // Formatted "in 2h 15m" or "6d 21h"
   description?: string;
   disabled?: boolean;

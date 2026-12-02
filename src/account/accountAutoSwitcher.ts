@@ -1,7 +1,14 @@
 import * as vscode from 'vscode';
 import { AccountInfo, AutoSwitchTarget } from '../types';
 import { StorageService } from '../storage';
-import { calculateModulatedInstantQuota, getAccountTierWeight, JitProbeResult, IdeActiveQuotaResult } from '../quota';
+import {
+  calculateModulatedInstantQuota,
+  getAccountTierWeight,
+  JitProbeResult,
+  IdeActiveQuotaResult,
+  reconcileActiveQuota,
+  RECONCILER_CONSTANTS
+} from '../quota';
 import { MODEL_WEIGHTS, SAFE_WEEKLY_THRESHOLDS, EXTENSION_DEFAULTS } from '../constants';
 
 export interface AccountAutoSwitcherContext {
@@ -12,7 +19,8 @@ export interface AccountAutoSwitcherContext {
   probeCandidate?: (email: string) => Promise<JitProbeResult>;
   onCandidateDepletedExternally?: (email: string, probeResult: JitProbeResult) => Promise<void>;
   onCandidateProbed?: (email: string, probeResult: JitProbeResult) => Promise<void>;
-  getIdeActiveQuota?: (options?: { forceRefresh?: boolean }) => Promise<IdeActiveQuotaResult | null>;
+  getIdeActiveQuota?: (options?: { forceRefresh?: boolean; bypassSharedCache?: boolean }) => Promise<IdeActiveQuotaResult | null>;
+  forceRefreshActiveApi?: (email: string) => Promise<void>;
   isStartupSyncing?: () => boolean;
   isIdeQuotaVerified?: (email: string) => boolean;
   markIdeQuotaVerified?: (email: string) => void;
@@ -25,8 +33,7 @@ export interface AccountAutoSwitcherContext {
  */
 export class AccountAutoSwitcher {
   private static readonly MAX_AUTO_SWITCH_ATTEMPTS = 2;
-  private static readonly POST_SWITCH_IDE_SETTLE_MS = 15000;
-  private static readonly IDE_CONFLICT_FORCE_COOLDOWN_MS = 20000;
+  private static readonly POST_SWITCH_IDE_SETTLE_MS = RECONCILER_CONSTANTS.POST_SWITCH_IDE_SETTLE_MS;
   /**
    * Time budget per switch slot used to compute per-account depletion cooldowns.
    * = POST_SWITCH settle (15s) + one IDE passive poll cycle (5s) = 20s.
@@ -44,7 +51,7 @@ export class AccountAutoSwitcher {
   private awaitingRecoverySwitch = false;
   private _isAutoSwitchInProgress = false;
   private lastSwitchCompletedAt = 0;
-  private lastIdeConflictForceAt = 0;
+  private lastTieBreakAt = 0;
 
   constructor(
     private readonly storage: StorageService,
@@ -53,47 +60,7 @@ export class AccountAutoSwitcher {
 
   public recordSwitchCompleted(): void {
     this.lastSwitchCompletedAt = Date.now();
-    this.lastIdeConflictForceAt = 0;
-  }
-
-  private getIdeTargetQuota(
-    ideQuota: IdeActiveQuotaResult | null | undefined,
-    expectedEmail: string,
-    target: AutoSwitchTarget,
-    requireGroupPayload: boolean
-  ): number | null {
-    if (!ideQuota || !ideQuota.email || ideQuota.email.toLowerCase() !== expectedEmail.toLowerCase()) {
-      return null;
-    }
-
-    if (requireGroupPayload) {
-      if (!Array.isArray(ideQuota.rawGroups) || ideQuota.rawGroups.length === 0) {
-        return null;
-      }
-      if (target === 'gemini' && (!ideQuota.geminiGroup || (!ideQuota.geminiGroup.fiveHour && !ideQuota.geminiGroup.weekly))) {
-        return null;
-      }
-      if (target === 'claude' && (!ideQuota.claudeGptGroup || (!ideQuota.claudeGptGroup.fiveHour && !ideQuota.claudeGptGroup.weekly))) {
-        return null;
-      }
-      if (
-        target === 'instant' &&
-        !ideQuota.geminiGroup?.fiveHour &&
-        !ideQuota.geminiGroup?.weekly &&
-        !ideQuota.claudeGptGroup?.fiveHour &&
-        !ideQuota.claudeGptGroup?.weekly
-      ) {
-        return null;
-      }
-    }
-
-    if (target === 'gemini') {
-      return ideQuota.geminiInstantPercentage;
-    }
-    if (target === 'claude') {
-      return ideQuota.claudeInstantPercentage;
-    }
-    return ideQuota.accountInstantPercentage;
+    this.lastTieBreakAt = 0;
   }
 
   public isAutoSwitchInProgress(): boolean {
@@ -379,7 +346,12 @@ export class AccountAutoSwitcher {
 
       // If account credentials are ok, wait until quota data is loaded before evaluating low quota
       if (active && !isAuthFailed && !isBanned) {
-        if (!active.lastRefreshedAt || !active.quotas || active.quotas.length === 0) {
+        const hasQuotaData = Boolean(
+          (active.quotas && active.quotas.length > 0) ||
+          active.geminiGroup ||
+          active.claudeGptGroup
+        );
+        if (!active.lastRefreshedAt || !hasQuotaData) {
           return;
         }
       }
@@ -387,71 +359,85 @@ export class AccountAutoSwitcher {
       const threshold = this.storage.getAutoSwitchThreshold();
       const target = this.storage.getAutoSwitchTarget();
 
-      const activeQuota = active ? this.getAccountTargetQuota(active, target) : 0;
-      const isDepleted = active ? activeQuota <= threshold : false;
       const isUnusable = !active ? this.awaitingRecoverySwitch : (isAuthFailed || isBanned);
+      const effectiveLastSwitchAt = this.storage.hasRecentSwitchEvent?.(AccountAutoSwitcher.POST_SWITCH_IDE_SETTLE_MS)
+        ? Math.max(this.lastSwitchCompletedAt, Date.now() - 1000)
+        : this.lastSwitchCompletedAt;
 
-      let ideOverrideDepleted = false;
-      let ideOverrideQuota = activeQuota;
-
-      if (active && !isDepleted && !isUnusable && this.ctx.getIdeActiveQuota) {
-        const pastPostSwitchSettle =
-          (!this.lastSwitchCompletedAt ||
-            Date.now() - this.lastSwitchCompletedAt >= AccountAutoSwitcher.POST_SWITCH_IDE_SETTLE_MS) &&
-          !this.storage.hasRecentSwitchEvent?.(AccountAutoSwitcher.POST_SWITCH_IDE_SETTLE_MS);
-
-        if (pastPostSwitchSettle) {
+      let reconciled: ReturnType<typeof reconcileActiveQuota> | undefined;
+      if (active && !isUnusable) {
+        let passiveIdeQuota: IdeActiveQuotaResult | null = null;
+        if (this.ctx.getIdeActiveQuota) {
           try {
-            let ideQuota = await this.ctx.getIdeActiveQuota({ forceRefresh: false });
-            let ideTargetQuota = this.getIdeTargetQuota(ideQuota, active.email, target, true);
+            passiveIdeQuota = await this.ctx.getIdeActiveQuota({ forceRefresh: false });
+          } catch {}
+        }
 
-            if (ideTargetQuota !== null && ideTargetQuota <= threshold) {
-              const isVerified = this.ctx.isIdeQuotaVerified?.(active.email) ?? false;
-              if (isVerified) {
-                ideOverrideDepleted = true;
-                ideOverrideQuota = ideTargetQuota;
-              } else if (Date.now() - this.lastIdeConflictForceAt >= AccountAutoSwitcher.IDE_CONFLICT_FORCE_COOLDOWN_MS) {
-                this.lastIdeConflictForceAt = Date.now();
-                const forcedQuota = await this.ctx.getIdeActiveQuota({ forceRefresh: true });
-                const forcedTargetQuota = this.getIdeTargetQuota(forcedQuota, active.email, target, true);
-                if (forcedTargetQuota !== null && forcedTargetQuota <= threshold) {
-                  this.ctx.markIdeQuotaVerified?.(active.email);
-                  ideOverrideDepleted = true;
-                  ideOverrideQuota = forcedTargetQuota;
-                }
-              }
+        const normalizeIdeResult = (raw: IdeActiveQuotaResult | null | undefined, defaultForced: boolean): IdeActiveQuotaResult | null => {
+          if (!raw || typeof raw !== 'object' || !raw.email) return null;
+          return raw.isForced === undefined ? { ...raw, isForced: defaultForced } : raw;
+        };
+
+        reconciled = reconcileActiveQuota({
+          account: active,
+          ideQuota: normalizeIdeResult(passiveIdeQuota, false),
+          target,
+          threshold,
+          lastSwitchCompletedAt: effectiveLastSwitchAt,
+          postSwitchSettleMs: AccountAutoSwitcher.POST_SWITCH_IDE_SETTLE_MS,
+          isIdeQuotaVerified: this.ctx.isIdeQuotaVerified?.(active.email) ?? false
+        });
+
+        if (reconciled.decision === 'tie_break') {
+          const canTieBreak = Date.now() - this.lastTieBreakAt >= RECONCILER_CONSTANTS.TIE_BREAKER_COOLDOWN_MS;
+          if (canTieBreak) {
+            this.lastTieBreakAt = Date.now();
+            console.log(`[AccountAutoSwitcher] ${reconciled.summary} Running active tie-breaker...`);
+            const [, forcedIdeRaw] = await Promise.all([
+              this.ctx.forceRefreshActiveApi ? this.ctx.forceRefreshActiveApi(active.email).catch(() => {}) : Promise.resolve(),
+              this.ctx.getIdeActiveQuota
+                ? this.ctx.getIdeActiveQuota({ forceRefresh: true, bypassSharedCache: true }).catch(() => null)
+                : Promise.resolve(null)
+            ]);
+            const latestActive = this.ctx.getActiveAccount() || active;
+            const forcedIde = normalizeIdeResult(forcedIdeRaw, true);
+            reconciled = reconcileActiveQuota({
+              account: latestActive,
+              ideQuota: forcedIde,
+              target,
+              threshold,
+              lastSwitchCompletedAt: effectiveLastSwitchAt,
+              postSwitchSettleMs: AccountAutoSwitcher.POST_SWITCH_IDE_SETTLE_MS,
+              isIdeQuotaVerified: this.ctx.isIdeQuotaVerified?.(latestActive.email) ?? false,
+              postTieBreaker: true
+            });
+            if (forcedIde && reconciled.ideTargetQuota !== undefined && reconciled.ideTargetQuota <= threshold) {
+              this.ctx.markIdeQuotaVerified?.(latestActive.email);
             }
-          } catch (conflictErr) {
-            console.warn('[AccountAutoSwitcher] Secondary IDE reverse-check failed:', conflictErr);
+          } else {
+            // Tie-breaker in cooldown: respect verified IDE depletion if confirmed, otherwise hold to avoid thrashing
+            const verifiedIdeLow =
+              (this.ctx.isIdeQuotaVerified?.(active.email) ?? false) &&
+              reconciled.ideTargetQuota !== undefined &&
+              reconciled.ideTargetQuota <= threshold;
+            reconciled = {
+              ...reconciled,
+              decision: verifiedIdeLow ? 'switch' : 'hold',
+              summary: verifiedIdeLow
+                ? `Tie-breaker in cooldown; verified IDE low (${reconciled.ideTargetQuota}% <= ${threshold}%).`
+                : `Tie-breaker in cooldown; holding (${reconciled.summary}).`
+            };
           }
+        }
+
+        if (reconciled.apiTargetQuota <= threshold && reconciled.decision === 'hold') {
+          console.log(`[AccountAutoSwitcher] Reconciler aborted premature switch: ${reconciled.summary}`);
         }
       }
 
-      if (isDepleted || ideOverrideDepleted || isUnusable) {
-        // SECONDARY GUARD: If trigger is API quota depletion (not auth failure, ban, or verified IDE override),
-        // check remaining quota of active account in IDE as a 2nd protection layer
-        // to prevent premature switches caused by stale or delayed Google API responses.
-        if (active && isDepleted && !ideOverrideDepleted && !isUnusable && this.ctx.getIdeActiveQuota) {
-          try {
-            const ideQuota = await this.ctx.getIdeActiveQuota({ forceRefresh: false });
-            const ideTargetQuota = this.getIdeTargetQuota(ideQuota, active.email, target, false);
-            if (ideTargetQuota !== null) {
-              if (ideTargetQuota > threshold) {
-                console.log(
-                  `[AccountAutoSwitcher] Secondary IDE Quota Guard: API reported ${active.email} has low quota (${activeQuota}% <= ${threshold}%), but IDE Language Server reports healthy quota (${ideTargetQuota}%). Aborting premature switch.`
-                );
-                return;
-              } else {
-                console.log(
-                  `[AccountAutoSwitcher] Secondary IDE Quota Guard: Confirmed low quota in IDE for ${active.email} (${ideTargetQuota}% <= ${threshold}%). Proceeding with auto-switch.`
-                );
-              }
-            }
-          } catch (guardErr) {
-            console.warn('[AccountAutoSwitcher] Secondary IDE Quota Guard check failed; falling back to API decision:', guardErr);
-          }
-        }
+      const shouldDepleteSwitch = Boolean(active && !isUnusable && reconciled?.decision === 'switch');
 
+      if (shouldDepleteSwitch || isUnusable) {
         const targetLabel = target === 'gemini' ? 'Gemini Instant' : target === 'claude' ? 'Claude & GPT Instant' : 'Account Instant';
 
         let reason: string;
@@ -461,10 +447,10 @@ export class AccountAutoSwitcher {
           reason = 'session not verified or expired';
         } else if (isBanned) {
           reason = 'account suspended/banned by Google';
-        } else if (ideOverrideDepleted) {
-          reason = `low ${targetLabel} (${ideOverrideQuota}% in IDE)`;
+        } else if (reconciled && reconciled.winner === 'ide' && reconciled.ideTargetQuota !== undefined) {
+          reason = `low ${targetLabel} (${reconciled.ideTargetQuota}% in IDE)`;
         } else {
-          reason = `low ${targetLabel} (${activeQuota}%)`;
+          reason = `low ${targetLabel} (${reconciled?.reconciledTargetQuota ?? 0}%)`;
         }
 
         // --- Dynamic per-account depletion cooldown ---
@@ -473,7 +459,7 @@ export class AccountAutoSwitcher {
         // slot = POST_SWITCH settle (15s) + one passive IDE poll cycle (5s) = 20s.
         // This gives the system time to visit every other candidate before returning to this account.
         // Only applied for quota depletion (not auth/ban, which are filtered by status checks).
-        if (active && (isDepleted || ideOverrideDepleted)) {
+        if (active && shouldDepleteSwitch) {
           const nowMs = Date.now();
           const activeEmailKey = active.email.toLowerCase();
           const slotMs = AccountAutoSwitcher.DEPLETION_PER_SLOT_MS;

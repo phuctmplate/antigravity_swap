@@ -4,7 +4,8 @@ import {
   AccountTierType,
   ModelQuota,
   QuotaBucket,
-  QuotaGroup
+  QuotaGroup,
+  ResetTimePrecision
 } from '../types';
 import { MODEL_WEIGHTS, SAFE_WEEKLY_THRESHOLDS } from '../constants';
 import {
@@ -20,7 +21,7 @@ import {
   extractFraction,
   formatCountdown,
   parseCountdownFromDescription,
-  synthesizeResetTimeFromDescription,
+  synthesizeResetTimeWithPrecision,
   formatModelDisplayName,
   normalizeModelKey,
   sortModelQuotas
@@ -134,13 +135,17 @@ export class QuotaParser {
         let remainingFraction = extractFraction(b);
         const descCountdown = parseCountdownFromDescription(b.description);
         let resetTime = b.resetTime || b.quotaInfo?.resetTime || b.quotaResetUTCTimestamp;
+        let resetTimePrecision: ResetTimePrecision = resetTime ? 'exact' : 'none';
         if (!resetTime && b.description) {
-          resetTime = synthesizeResetTimeFromDescription(b.description);
+          const synthesized = synthesizeResetTimeWithPrecision(b.description);
+          resetTime = synthesized.resetTime;
+          resetTimePrecision = synthesized.precision;
         }
 
         // PHYSICAL SAFEGUARD: A 5h rolling window by definition CANNOT have a reset time > 5.5 hours away!
         if (windowType === '5h' && resetTime && isResetTimeBeyond5Hours(resetTime)) {
           resetTime = undefined;
+          resetTimePrecision = 'none';
         }
 
         const percentage = Math.round(remainingFraction * 100);
@@ -160,6 +165,7 @@ export class QuotaParser {
           remainingFraction,
           percentage,
           resetTime,
+          resetTimePrecision,
           resetCountdown,
           description: b.description,
           disabled: false
@@ -496,6 +502,7 @@ export class QuotaParser {
             remainingFraction: minGemini5hModel.remainingFraction,
             percentage: Math.round(minGemini5hModel.remainingFraction * 100),
             resetTime: rTime,
+            resetTimePrecision: rTime ? 'exact' : 'none',
             resetCountdown: rTime ? formatCountdown(rTime) : undefined,
             description: 'Rolling 5-hour limit for Gemini models',
             disabled: false
@@ -505,11 +512,17 @@ export class QuotaParser {
           geminiGroup.fiveHour.percentage = Math.round(minGemini5hModel.remainingFraction * 100);
           if (rTime) {
             geminiGroup.fiveHour.resetTime = rTime;
+            geminiGroup.fiveHour.resetTimePrecision = modelReset ? 'exact' : (geminiGroup.fiveHour.resetTimePrecision ?? 'exact');
             geminiGroup.fiveHour.resetCountdown = formatCountdown(rTime);
           }
         } else if (!geminiGroup.fiveHour.resetTime && rTime) {
           geminiGroup.fiveHour.resetTime = rTime;
+          geminiGroup.fiveHour.resetTimePrecision = modelReset ? 'exact' : (geminiGroup.fiveHour.resetTimePrecision ?? 'exact');
           geminiGroup.fiveHour.resetCountdown = formatCountdown(rTime);
+        } else if (modelReset && geminiGroup.fiveHour.resetTimePrecision !== 'exact') {
+          geminiGroup.fiveHour.resetTime = modelReset;
+          geminiGroup.fiveHour.resetTimePrecision = 'exact';
+          geminiGroup.fiveHour.resetCountdown = formatCountdown(modelReset);
         }
       }
     }
@@ -534,6 +547,7 @@ export class QuotaParser {
             remainingFraction: minClaude5hModel.remainingFraction,
             percentage: Math.round(minClaude5hModel.remainingFraction * 100),
             resetTime: rTime,
+            resetTimePrecision: rTime ? 'exact' : 'none',
             resetCountdown: rTime ? formatCountdown(rTime) : undefined,
             description: 'Rolling 5-hour limit for Claude & GPT models',
             disabled: false
@@ -543,11 +557,17 @@ export class QuotaParser {
           claudeGptGroup.fiveHour.percentage = Math.round(minClaude5hModel.remainingFraction * 100);
           if (rTime) {
             claudeGptGroup.fiveHour.resetTime = rTime;
+            claudeGptGroup.fiveHour.resetTimePrecision = modelReset ? 'exact' : (claudeGptGroup.fiveHour.resetTimePrecision ?? 'exact');
             claudeGptGroup.fiveHour.resetCountdown = formatCountdown(rTime);
           }
         } else if (!claudeGptGroup.fiveHour.resetTime && rTime) {
           claudeGptGroup.fiveHour.resetTime = rTime;
+          claudeGptGroup.fiveHour.resetTimePrecision = modelReset ? 'exact' : (claudeGptGroup.fiveHour.resetTimePrecision ?? 'exact');
           claudeGptGroup.fiveHour.resetCountdown = formatCountdown(rTime);
+        } else if (modelReset && claudeGptGroup.fiveHour.resetTimePrecision !== 'exact') {
+          claudeGptGroup.fiveHour.resetTime = modelReset;
+          claudeGptGroup.fiveHour.resetTimePrecision = 'exact';
+          claudeGptGroup.fiveHour.resetCountdown = formatCountdown(modelReset);
         }
       }
     }
@@ -591,6 +611,7 @@ export class QuotaParser {
               remainingFraction: minGeminiWeeklyModel.remainingFraction,
               percentage: Math.round(minGeminiWeeklyModel.remainingFraction * 100),
               resetTime: rTime,
+              resetTimePrecision: rTime ? 'exact' : 'none',
               resetCountdown: rTime ? formatCountdown(rTime) : undefined,
               description: 'Weekly plan limit for Gemini models',
               disabled: false
@@ -600,10 +621,16 @@ export class QuotaParser {
             geminiGroup.weekly.percentage = Math.round(minGeminiWeeklyModel.remainingFraction * 100);
             if (minGeminiWeeklyModel.resetTime) {
               geminiGroup.weekly.resetTime = minGeminiWeeklyModel.resetTime;
+              geminiGroup.weekly.resetTimePrecision = 'exact';
               geminiGroup.weekly.resetCountdown = formatCountdown(minGeminiWeeklyModel.resetTime);
             }
           } else if (!geminiGroup.weekly.resetTime && minGeminiWeeklyModel.resetTime && new Date(minGeminiWeeklyModel.resetTime).getTime() > Date.now()) {
             geminiGroup.weekly.resetTime = minGeminiWeeklyModel.resetTime;
+            geminiGroup.weekly.resetTimePrecision = 'exact';
+            geminiGroup.weekly.resetCountdown = formatCountdown(minGeminiWeeklyModel.resetTime);
+          } else if (geminiGroup.weekly.resetTimePrecision !== 'exact' && minGeminiWeeklyModel.resetTime && new Date(minGeminiWeeklyModel.resetTime).getTime() > Date.now()) {
+            geminiGroup.weekly.resetTime = minGeminiWeeklyModel.resetTime;
+            geminiGroup.weekly.resetTimePrecision = 'exact';
             geminiGroup.weekly.resetCountdown = formatCountdown(minGeminiWeeklyModel.resetTime);
           }
         }
@@ -668,6 +695,7 @@ export class QuotaParser {
             remainingFraction: minClaudeWeeklyModel.remainingFraction,
             percentage: Math.round(minClaudeWeeklyModel.remainingFraction * 100),
             resetTime: rTime,
+            resetTimePrecision: rTime ? 'exact' : 'none',
             resetCountdown: rTime ? formatCountdown(rTime) : undefined,
             description: 'Weekly plan limit for Claude & GPT models',
             disabled: false
@@ -677,10 +705,16 @@ export class QuotaParser {
           claudeGptGroup.weekly.percentage = Math.round(minClaudeWeeklyModel.remainingFraction * 100);
           if (minClaudeWeeklyModel.resetTime) {
             claudeGptGroup.weekly.resetTime = minClaudeWeeklyModel.resetTime;
+            claudeGptGroup.weekly.resetTimePrecision = 'exact';
             claudeGptGroup.weekly.resetCountdown = formatCountdown(minClaudeWeeklyModel.resetTime);
           }
         } else if (!claudeGptGroup.weekly.resetTime && minClaudeWeeklyModel.resetTime && new Date(minClaudeWeeklyModel.resetTime).getTime() > Date.now()) {
           claudeGptGroup.weekly.resetTime = minClaudeWeeklyModel.resetTime;
+          claudeGptGroup.weekly.resetTimePrecision = 'exact';
+          claudeGptGroup.weekly.resetCountdown = formatCountdown(minClaudeWeeklyModel.resetTime);
+        } else if (claudeGptGroup.weekly.resetTimePrecision !== 'exact' && minClaudeWeeklyModel.resetTime && new Date(minClaudeWeeklyModel.resetTime).getTime() > Date.now()) {
+          claudeGptGroup.weekly.resetTime = minClaudeWeeklyModel.resetTime;
+          claudeGptGroup.weekly.resetTimePrecision = 'exact';
           claudeGptGroup.weekly.resetCountdown = formatCountdown(minClaudeWeeklyModel.resetTime);
         }
       }

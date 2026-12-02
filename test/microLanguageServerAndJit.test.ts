@@ -700,4 +700,68 @@ describe('JIT Pre-Switch Verification Guard Suite', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('updateSharedIdeQuotaCache acquires exclusive lock, skips stale timestamps, and cleans up lock', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const {
+      updateSharedIdeQuotaCache,
+      getFreshSharedIdeQuotaCache,
+      tryAcquireIdeQuotaLock,
+      releaseIdeQuotaLock
+    } = require('../src/quota/ideLocalAgyClient');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cache-sync-'));
+    const cacheFilePath = path.join(tmpDir, '.ide-quota-cache.json');
+    const lockPath = `${cacheFilePath}.lock`;
+    const baseTime = Date.now();
+    const makeSnap = (pct: number, fetchedAt: number, isForced: boolean, email = 'multi.win@example.com') => ({
+      email,
+      geminiInstantPercentage: pct,
+      claudeInstantPercentage: 100,
+      accountInstantPercentage: pct,
+      overallQuotaPercentage: pct,
+      fetchedAt,
+      isForced,
+      rawGroups: []
+    });
+
+    try {
+      // 1. Initial forced write writes cache and cleanly releases lock
+      updateSharedIdeQuotaCache(makeSnap(80, baseTime, true), cacheFilePath);
+      assert.strictEqual(fs.existsSync(lockPath), false, 'Must release .lock after synchronous cache update');
+      let cached = getFreshSharedIdeQuotaCache({ cacheFilePath, cacheTtlMs: 25000 });
+      assert.strictEqual(cached?.geminiInstantPercentage, 80);
+
+      // 2. Older timestamp for same account must NOT overwrite newer snapshot
+      updateSharedIdeQuotaCache(makeSnap(95, baseTime - 2000, false), cacheFilePath);
+      cached = getFreshSharedIdeQuotaCache({ cacheFilePath, cacheTtlMs: 25000 });
+      assert.strictEqual(cached?.geminiInstantPercentage, 80, 'Older fetchedAt must not overwrite newer cache');
+
+      // 3. Same timestamp passive snapshot must NOT downgrade isForced=true snapshot
+      updateSharedIdeQuotaCache(makeSnap(90, baseTime, false), cacheFilePath);
+      cached = getFreshSharedIdeQuotaCache({ cacheFilePath, cacheTtlMs: 25000 });
+      assert.strictEqual(cached?.geminiInstantPercentage, 80);
+      assert.strictEqual(cached?.isForced, true);
+
+      // 4. While another live instance holds .lock, passive writer skips cleanly and keeps other PID lock intact
+      const otherPid = process.pid + 1;
+      assert.strictEqual(tryAcquireIdeQuotaLock(lockPath, 5000, otherPid), true);
+      updateSharedIdeQuotaCache(makeSnap(70, baseTime + 3000, false), cacheFilePath);
+      cached = getFreshSharedIdeQuotaCache({ cacheFilePath, cacheTtlMs: 25000 });
+      assert.strictEqual(cached?.geminiInstantPercentage, 80, 'Must skip write while another live instance holds lock');
+      const lockOwner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      assert.strictEqual(lockOwner.pid, otherPid);
+      releaseIdeQuotaLock(lockPath, otherPid);
+
+      // 5. Newer organic change succeeds once lock is free and releases lock cleanly
+      updateSharedIdeQuotaCache(makeSnap(70, baseTime + 5000, false), cacheFilePath);
+      assert.strictEqual(fs.existsSync(lockPath), false);
+      cached = getFreshSharedIdeQuotaCache({ cacheFilePath, cacheTtlMs: 25000 });
+      assert.strictEqual(cached?.geminiInstantPercentage, 70);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

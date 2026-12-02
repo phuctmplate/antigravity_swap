@@ -175,11 +175,13 @@ export class StatusBarService implements vscode.Disposable {
 
       // 1. Passive 5s RAM read from agy.exe (0 Google API calls).
       // If agy already refreshed on its own (e.g. while streaming), immediately update Status Bar & reset 20s timer.
+      // Pass bypassSharedCache: true so unchanged passive checks never touch .ide-quota-cache.json timestamps.
       if (this.cachedIdeQuota) {
         const passiveRes = await this.accountService.getActiveAccountIdeQuota(1500, {
           expectedEmail: active.email,
           forceRefresh: false,
-          skipCacheRead: true
+          skipCacheRead: true,
+          bypassSharedCache: true
         });
         if (this.accountService.getActiveAccount()?.email?.toLowerCase() !== targetEmailLower) {
           return;
@@ -201,17 +203,19 @@ export class StatusBarService implements vscode.Disposable {
 
       // 2. Fallback forced refresh when cache is empty, post-startup verify is pending,
       // or >= 20s focused (35s unfocused) passed with no organic change.
+      // Allow a 500ms timer/RPC-latency tolerance so the 4th 5s tick (20s) isn't pushed to 25s.
       const isFocused = vscode.window.state?.focused !== false;
       const ttlMs = isFocused ? EXTENSION_DEFAULTS.ACTIVE_FORCE_REFRESH_THRESHOLD_MS : 35000;
+      const effectiveTtlMs = Math.max(1000, ttlMs - 500);
       const needsPostStartupForce =
         !this.hadForceRefreshForCurrentEmail && !this.accountService.isStartupSyncingState?.();
-      if (this.cachedIdeQuota && !needsPostStartupForce && Date.now() - this.lastIdeSyncAt < ttlMs) {
+      if (this.cachedIdeQuota && !needsPostStartupForce && Date.now() - this.lastIdeSyncAt < effectiveTtlMs) {
         return;
       }
 
       const ideRes = await this.accountService.getActiveAccountIdeQuota(2500, {
         expectedEmail: active.email,
-        cacheTtlMs: ttlMs,
+        cacheTtlMs: effectiveTtlMs,
         forceRefresh: true
       });
       if (this.accountService.getActiveAccount()?.email?.toLowerCase() !== targetEmailLower) {
@@ -275,37 +279,31 @@ export class StatusBarService implements vscode.Disposable {
       this.cachedIdeQuota.email.toLowerCase() === active.email.toLowerCase(),
     );
 
-    const geminiPct = hasIdeQuota
-      ? this.cachedIdeQuota!.geminiInstantPercentage
-      : this.accountService.getAccountTargetQuota(active, "gemini");
-    const claudePct = hasIdeQuota
-      ? this.cachedIdeQuota!.claudeInstantPercentage
-      : this.accountService.getAccountTargetQuota(active, "claude");
-    const accountInstantPct = hasIdeQuota
-      ? this.cachedIdeQuota!.accountInstantPercentage
-      : this.accountService.getAccountTargetQuota(active, "instant");
-    const activePct = hasIdeQuota
-      ? this.cachedIdeQuota!.overallQuotaPercentage
-      : (active.averageQuotaPercentage ?? 0);
+    const geminiPct = hasIdeQuota ? this.cachedIdeQuota!.geminiInstantPercentage : undefined;
+    const claudePct = hasIdeQuota ? this.cachedIdeQuota!.claudeInstantPercentage : undefined;
+    const accountInstantPct = hasIdeQuota ? this.cachedIdeQuota!.accountInstantPercentage : undefined;
+    const activePct = hasIdeQuota ? this.cachedIdeQuota!.overallQuotaPercentage : undefined;
 
     const autoSwitchTarget = this.accountService.getAutoSwitchTarget();
-    let targetQuota: number;
-    if (autoSwitchTarget === "gemini") {
-      targetQuota = geminiPct;
-    } else if (autoSwitchTarget === "claude") {
-      targetQuota = claudePct;
-    } else {
-      targetQuota = accountInstantPct;
+    let targetQuota: number | undefined;
+    if (hasIdeQuota) {
+      if (autoSwitchTarget === "gemini") {
+        targetQuota = geminiPct;
+      } else if (autoSwitchTarget === "claude") {
+        targetQuota = claudePct;
+      } else {
+        targetQuota = accountInstantPct;
+      }
     }
 
-    // Color indicator based on quota health
-    let icon = "$(zap)";
+    // Color indicator based purely on IDE quota health (never API fallback)
+    let icon = hasIdeQuota ? "$(zap)" : "$(sync~spin)";
     if (active.isBanned) {
       icon = "$(error)";
       this.statusBarItem.backgroundColor = new vscode.ThemeColor(
         "statusBarItem.errorBackground",
       );
-    } else if (targetQuota < 20) {
+    } else if (targetQuota !== undefined && targetQuota < 20) {
       icon = "$(warning)";
       this.statusBarItem.backgroundColor = new vscode.ThemeColor(
         "statusBarItem.warningBackground",
@@ -314,30 +312,16 @@ export class StatusBarService implements vscode.Disposable {
       this.statusBarItem.backgroundColor = undefined;
     }
 
-    const hasActiveClaudeGroup = hasIdeQuota
-      ? Boolean(this.cachedIdeQuota!.claudeGptGroup)
-      : Boolean(
-          active.claudeGptGroup ||
-          active.quotaGroups?.some(
-            (g) =>
-              g.id === "claude_gpt" ||
-              g.name.toLowerCase().includes("claude") ||
-              g.name.toLowerCase().includes("gpt"),
-          ) ||
-          (active.quotas ?? []).some(
-            (q) =>
-              !q.disabled &&
-              q.percentage >= 0 &&
-              (q.displayName.toLowerCase().includes("claude") ||
-                q.displayName.toLowerCase().includes("gpt")),
-          ),
-        );
-
-    const familyParts = [`Gemini Instant: ${geminiPct}%`];
-    if (hasActiveClaudeGroup) {
-      familyParts.push(`C&G Instant: ${claudePct}%`);
+    if (hasIdeQuota) {
+      const hasActiveClaudeGroup = Boolean(this.cachedIdeQuota!.claudeGptGroup);
+      const familyParts = [`Gemini Instant: ${geminiPct}%`];
+      if (hasActiveClaudeGroup) {
+        familyParts.push(`C&G Instant: ${claudePct}%`);
+      }
+      this.statusBarItem.text = `${icon} ${displayName} (${familyParts.join(", ")}) | Pool Instant: ${instantPct}%`;
+    } else {
+      this.statusBarItem.text = `${icon} ${displayName} (IDE Syncing...) | Pool Instant: ${instantPct}%`;
     }
-    this.statusBarItem.text = `${icon} ${displayName} (${familyParts.join(", ")}) | Pool Instant: ${instantPct}%`;
 
     // Build a clean, readable MarkdownString tooltip
     const md = new vscode.MarkdownString("", true);
@@ -358,9 +342,11 @@ export class StatusBarService implements vscode.Disposable {
     // Active account info
     const accountHealthIcon = active.isBanned
       ? "$(error)"
-      : targetQuota < 20
-        ? "$(warning)"
-        : "$(check)";
+      : targetQuota === undefined
+        ? "$(sync)"
+        : targetQuota < 20
+          ? "$(warning)"
+          : "$(check)";
     const emailCode = `\`${active.email}\``;
     const nameDisplay =
       active.name && active.name !== active.email
@@ -368,69 +354,19 @@ export class StatusBarService implements vscode.Disposable {
         : emailCode;
     md.appendMarkdown(`**Active:** ${nameDisplay} ${accountHealthIcon}\n\n`);
 
-    // Model quotas section - concise and grouped by model family
+    // Model quotas section - strictly driven by IDE data (isolated from API fallback)
     const isFree =
       !active.tierBadge ||
       active.tierBadge === "STANDARD FREE" ||
       active.accountType?.toLowerCase().includes("free") === true;
-    const isPro =
-      active.tierBadge === "PRO" || active.tierBadge === "AI PREMIUM";
-    const isUltra =
-      active.tierBadge === "ULTRA" || active.tierBadge === "ENTERPRISE";
-    const quotas = active.quotas ?? [];
-    const weeklyQuotas = quotas.filter(
-      (q) => q.windowType === "weekly" && !q.disabled && q.percentage >= 0,
-    );
-    const fiveHourQuotas = quotas.filter(
-      (q) => q.windowType === "5h" && !q.disabled && q.percentage >= 0,
-    );
 
-    const geminiGroup =
-      (hasIdeQuota ? this.cachedIdeQuota!.geminiGroup : undefined) ||
-      active.geminiGroup ||
-      active.quotaGroups?.find(
-        (g) =>
-          g.id === "gemini" ||
-          g.name.toLowerCase().includes("gemini"),
-      );
-    const geminiWeekly =
-      geminiGroup?.weekly ||
-      weeklyQuotas.find(
-        (q) =>
-          q.displayName.toLowerCase().includes("gemini") ||
-          q.displayName.toLowerCase().includes("pro"),
-      );
-    const gemini5h =
-      geminiGroup?.fiveHour ||
-      fiveHourQuotas.find(
-        (q) =>
-          q.displayName.toLowerCase().includes("gemini") ||
-          q.displayName.toLowerCase().includes("flash"),
-      );
+    const geminiGroup = hasIdeQuota ? this.cachedIdeQuota!.geminiGroup : undefined;
+    const geminiWeekly = geminiGroup?.weekly;
+    const gemini5h = geminiGroup?.fiveHour;
 
-    const claudeGroup =
-      (hasIdeQuota ? this.cachedIdeQuota!.claudeGptGroup : undefined) ||
-      active.claudeGptGroup ||
-      active.quotaGroups?.find(
-        (g) =>
-          g.id === "claude_gpt" ||
-          g.name.toLowerCase().includes("claude") ||
-          g.name.toLowerCase().includes("gpt"),
-      );
-    const claudeWeekly =
-      claudeGroup?.weekly ||
-      weeklyQuotas.find(
-        (q) =>
-          q.displayName.toLowerCase().includes("claude") ||
-          q.displayName.toLowerCase().includes("gpt"),
-      );
-    const claude5h =
-      claudeGroup?.fiveHour ||
-      fiveHourQuotas.find(
-        (q) =>
-          q.displayName.toLowerCase().includes("claude") ||
-          q.displayName.toLowerCase().includes("gpt"),
-      );
+    const claudeGroup = hasIdeQuota ? this.cachedIdeQuota!.claudeGptGroup : undefined;
+    const claudeWeekly = claudeGroup?.weekly;
+    const claude5h = claudeGroup?.fiveHour;
 
     const formatBucket = (b?: {
       percentage: number;
@@ -446,7 +382,7 @@ export class StatusBarService implements vscode.Disposable {
       const reset = b.resetCountdown ? ` *(resets ${b.resetCountdown})*` : "";
       return `**${pct}**${reset}`;
     };
-    if (geminiWeekly || gemini5h || claudeWeekly || claude5h) {
+    if (hasIdeQuota && (geminiWeekly || gemini5h || claudeWeekly || claude5h)) {
       const instantBreakdown =
         claudeWeekly || claude5h
           ? `Gemini Instant Quota: **${geminiPct}%** · Claude & GPT Instant Quota: **${claudePct}%**`
@@ -464,10 +400,12 @@ export class StatusBarService implements vscode.Disposable {
         ((geminiWeekly &&
           geminiWeekly.percentage < SAFE_WEEKLY_THRESHOLDS.GEMINI &&
           gemini5h &&
+          geminiPct !== undefined &&
           gemini5h.percentage > geminiPct) ||
           (claudeWeekly &&
             claudeWeekly.percentage < SAFE_WEEKLY_THRESHOLDS.CLAUDE_GPT &&
             claude5h &&
+            claudePct !== undefined &&
             claude5h.percentage > claudePct));
       if (isAttenuated) {
         md.appendMarkdown(
@@ -475,7 +413,7 @@ export class StatusBarService implements vscode.Disposable {
         );
       }
 
-      md.appendMarkdown(`**$(pulse) Model Quotas**\n\n`);
+      md.appendMarkdown(`**$(pulse) Model Quotas (IDE)**\n\n`);
 
       if (gemini5h || geminiWeekly) {
         const parts: string[] = [];
@@ -510,39 +448,9 @@ export class StatusBarService implements vscode.Disposable {
           `* ${cIcon} **C&G (Claude & GPT):** ${parts.join(" · ")}\n\n`,
         );
       }
-    } else if (quotas.length > 0) {
-      const instantBreakdown =
-        claudeWeekly || claude5h
-          ? `Gemini Instant Quota: **${geminiPct}%** · Claude & GPT Instant Quota: **${claudePct}%**`
-          : `Gemini Instant Quota: **${geminiPct}%**`;
-      md.appendMarkdown(
-        `**$(zap) Account Instant Quota:** **${accountInstantPct}%** (${instantBreakdown})\n\n`,
-      );
-      md.appendMarkdown(
-        `**$(dashboard) Account Total Quota:** **${activePct}%**\n\n`,
-      );
-      md.appendMarkdown(`**$(pulse) Model Quotas**\n\n`);
-      for (const q of quotas) {
-        const isUnlimited = q.percentage === -1;
-        const num = Math.max(0, Math.min(100, q.percentage || 0));
-        const pct = isUnlimited ? "Unlimited" : `${num}%`;
-        const healthIcon = isUnlimited
-          ? "$(infinity)"
-          : num > 50
-            ? "$(check)"
-            : num > 20
-              ? "$(warning)"
-              : "$(error)";
-        const resetInfo = q.resetCountdown
-          ? ` *(resets ${q.resetCountdown})*`
-          : "";
-        md.appendMarkdown(
-          `* ${healthIcon} **${q.displayName}**: **${pct}**${resetInfo}\n\n`,
-        );
-      }
     } else if (!active.isBanned) {
       md.appendMarkdown(
-        `$(info) No quota data yet. Open the panel and click **Refresh Quotas**.\n\n`,
+        `$(sync) *Waiting for live quota data from Antigravity IDE...*\n\n`,
       );
     }
 

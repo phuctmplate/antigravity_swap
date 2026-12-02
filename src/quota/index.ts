@@ -4,6 +4,8 @@ export { calculateModulatedInstantQuota, getAccountTierWeight } from './quotaCal
 export { determineAccountTier } from './quotaClassifier';
 export { GoogleDirectApiClient, MicroLanguageServerClient } from './googleDirectApiClient';
 export type { JitProbeResult } from './googleDirectApiClient';
-export { fetchActiveAccountQuotaFromIde, updateSharedIdeQuotaCache, clearSharedIdeQuotaCache, getLocalAgyHubInfo, getAllLocalAgyHubs, forceReloadAllLocalAgyHubs, getLiveIdeServerAuthState, classifyLiveIdeServerAuthState } from './ideLocalAgyClient';
+export { fetchActiveAccountQuotaFromIde, updateSharedIdeQuotaCache, clearSharedIdeQuotaCache, getLocalAgyHubInfo, getAllLocalAgyHubs, forceReloadAllLocalAgyHubs, getLiveIdeServerAuthState, classifyLiveIdeServerAuthState, isProcessAlive } from './ideLocalAgyClient';
 export type { IdeActiveQuotaResult, LocalAgyHubInfo, IdeQuotaFetchOptions, LiveIdeServerAuthState } from './ideLocalAgyClient';
+export { reconcileActiveQuota, RECONCILER_CONSTANTS } from './quotaReconciler';
+export type { ReconcileActiveQuotaInput, ReconcileActiveQuotaResult, ReconcileDecision, ReconcileSource, BucketReconcileResult } from './quotaReconciler';
 

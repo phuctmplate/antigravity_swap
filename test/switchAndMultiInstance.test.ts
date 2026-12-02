@@ -1563,7 +1563,7 @@ describe('Account Switch and Multi-Instance Sync Suite', () => {
     let geminiPct = 90;
     const stateChangeEmitter = new mockVscode.EventEmitter();
     const activeAcc = createMockAccount('sb.smart@example.com', { isActive: true, averageQuotaPercentage: 50 });
-    const ideCalls: Array<{ forceRefresh?: boolean; skipCacheRead?: boolean }> = [];
+    const ideCalls: Array<{ forceRefresh?: boolean; skipCacheRead?: boolean; bypassSharedCache?: boolean; cacheTtlMs?: number }> = [];
 
     const mockAccountService: any = {
       onDidChangeState: stateChangeEmitter.event,
@@ -1574,7 +1574,12 @@ describe('Account Switch and Multi-Instance Sync Suite', () => {
       getAccountTargetQuota: () => 50,
       getIdeSessionEmail: () => 'sb.smart@example.com',
       getActiveAccountIdeQuota: async (_timeoutMs: number, opts?: any) => {
-        ideCalls.push({ forceRefresh: opts?.forceRefresh, skipCacheRead: opts?.skipCacheRead });
+        ideCalls.push({
+          forceRefresh: opts?.forceRefresh,
+          skipCacheRead: opts?.skipCacheRead,
+          bypassSharedCache: opts?.bypassSharedCache,
+          cacheTtlMs: opts?.cacheTtlMs
+        });
         return {
           email: 'sb.smart@example.com',
           geminiInstantPercentage: geminiPct,
@@ -1582,6 +1587,7 @@ describe('Account Switch and Multi-Instance Sync Suite', () => {
           accountInstantPercentage: 92,
           overallQuotaPercentage: 95,
           fetchedAt: Date.now(),
+          isForced: Boolean(opts?.forceRefresh),
           rawGroups: []
         };
       }
@@ -1599,18 +1605,24 @@ describe('Account Switch and Multi-Instance Sync Suite', () => {
       assert.strictEqual(ideCalls.length, 2, 'Must NOT follow up with forceRefresh when passive read caught organic change');
       assert.strictEqual(ideCalls[1].forceRefresh, false);
       assert.strictEqual(ideCalls[1].skipCacheRead, true);
+      assert.strictEqual(ideCalls[1].bypassSharedCache, true);
 
-      // 2. Unchanged & < 20s -> passive check only, zero forced refresh
+      // 2. Unchanged & < 20s -> passive check only, zero forced refresh, shared cache mtime untouched
+      const cacheMtimeBeforeUnchanged = fs.statSync(cacheFilePath).mtimeMs;
       await sb.refreshIdeQuota();
       assert.strictEqual(ideCalls.length, 3);
       assert.strictEqual(ideCalls[2].forceRefresh, false);
+      assert.strictEqual(ideCalls[2].bypassSharedCache, true);
+      assert.strictEqual(fs.statSync(cacheFilePath).mtimeMs, cacheMtimeBeforeUnchanged);
 
-      // 3. Unchanged & >= 20s -> passive check + single forceRefresh: true fallback
-      (sb as any).lastIdeSyncAt = Date.now() - 21000;
+      // 3. Unchanged & >= 19.5s (4th 5s tick with timer/RPC jitter) -> passive check + single forceRefresh: true fallback
+      (sb as any).lastIdeSyncAt = Date.now() - 19600;
       await sb.refreshIdeQuota();
       assert.strictEqual(ideCalls.length, 5);
       assert.strictEqual(ideCalls[3].forceRefresh, false);
+      assert.strictEqual(ideCalls[3].bypassSharedCache, true);
       assert.strictEqual(ideCalls[4].forceRefresh, true);
+      assert.strictEqual(ideCalls[4].cacheTtlMs, 19500);
     } finally {
       sb.dispose();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2420,5 +2432,67 @@ describe('Account Switch and Multi-Instance Sync Suite', () => {
     const depMap7: Map<string, number> = (loopSwitcher as any).depletedAccountsUntil;
     assert.ok(depMap7.has('c@e.com'), 'C must have depletion cooldown');
     assert.ok(depMap7.has('d@e.com'), 'D must have depletion cooldown');
+  });
+
+  it('DistributedSyncManager prevents orphan FETCHING leases from renewRefreshLease, caps lease hold at 90s, and recovers from dead PIDs', async () => {
+    const { DistributedSyncManager } = require('../src/storage/distributedSync');
+    const tmpLeaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-lease-test-'));
+    const accountsFile = path.join(tmpLeaseDir, 'accounts.json');
+    const leaseFile = path.join(tmpLeaseDir, '.refresh-lease.json');
+
+    const syncMgr = new DistributedSyncManager(
+      { onDidChange: () => ({ dispose: () => {} }) } as any,
+      () => {},
+      () => {},
+      () => {},
+      () => 0,
+      () => accountsFile
+    );
+
+    try {
+      // 1. renewRefreshLease() when no lease file exists must NOT create an orphan FETCHING lease or start keep-alive
+      syncMgr.renewRefreshLease();
+      assert.strictEqual(fs.existsSync(leaseFile), false, 'renewRefreshLease must not create FETCHING lease when none exists');
+      assert.strictEqual((syncMgr as any).leaseKeepAliveTimer, undefined, 'Must not start keep-alive timer without active lease');
+
+      // 2. renewRefreshLease() when IDLE must remain IDLE and never flip to FETCHING
+      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'IDLE', lastCompletedAt: Date.now() - 60000, pid: process.pid }), 'utf8');
+      syncMgr.renewRefreshLease();
+      const afterIdleRenew = JSON.parse(fs.readFileSync(leaseFile, 'utf8'));
+      assert.strictEqual(afterIdleRenew.status, 'IDLE', 'renewRefreshLease must NOT turn an IDLE lease into FETCHING');
+      assert.strictEqual((syncMgr as any).leaseKeepAliveTimer, undefined, 'Must not start keep-alive timer on IDLE lease');
+
+      // 3. renewRefreshLease() when held by another PID must NOT hijack or start keep-alive
+      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', acquiredAt: Date.now(), startedAt: Date.now(), pid: process.pid + 1234 }), 'utf8');
+      syncMgr.renewRefreshLease();
+      const otherPidLease = JSON.parse(fs.readFileSync(leaseFile, 'utf8'));
+      assert.strictEqual(otherPidLease.pid, process.pid + 1234);
+      assert.strictEqual((syncMgr as any).leaseKeepAliveTimer, undefined);
+
+      // 4. Dead-PID takeover: fresh startedAt with non-existent PID 999999 must be reclaimed immediately
+      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', acquiredAt: Date.now(), startedAt: Date.now(), pid: 999999 }), 'utf8');
+      const reclaimedDead = syncMgr.tryAcquireRefreshLease(false);
+      assert.strictEqual(reclaimedDead, true, 'Must reclaim FETCHING lease held by dead PID immediately');
+      const activeLease = JSON.parse(fs.readFileSync(leaseFile, 'utf8'));
+      assert.strictEqual(activeLease.status, 'FETCHING');
+      assert.strictEqual(activeLease.pid, process.pid);
+      assert.ok(typeof activeLease.acquiredAt === 'number');
+      syncMgr.releaseRefreshLease();
+
+      // 5. MAX_LEASE_HOLD_MS (90s) cap auto-releases stuck FETCHING leases via renewRefreshLeaseAsync
+      const oldAcquired = Date.now() - 95000;
+      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', acquiredAt: oldAcquired, startedAt: Date.now() - 2000, pid: process.pid }), 'utf8');
+      await syncMgr.renewRefreshLeaseAsync();
+      const expiredCap = JSON.parse(fs.readFileSync(leaseFile, 'utf8'));
+      assert.strictEqual(expiredCap.status, 'IDLE', 'Lease held > 90s must auto-release to IDLE');
+
+      // 6. tryAcquireRefreshLease also overrides another alive-looking lease if acquiredAt > 90s ago
+      fs.writeFileSync(leaseFile, JSON.stringify({ status: 'FETCHING', acquiredAt: Date.now() - 95000, startedAt: Date.now(), pid: process.pid }), 'utf8');
+      const overrodeStuck = syncMgr.tryAcquireRefreshLease(false);
+      assert.strictEqual(overrodeStuck, true, 'Must override FETCHING lease that exceeded MAX_LEASE_HOLD_MS (90s)');
+    } finally {
+      syncMgr.releaseRefreshLease();
+      try { fs.rmSync(tmpLeaseDir, { recursive: true, force: true }); } catch {}
+    }
   });
 });
